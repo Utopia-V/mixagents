@@ -173,6 +173,32 @@ a new runtime identity for new agents; editing a description or tags does not.
 An existing agent keeps the runtime identity in its id, as long as its
 credential is still available.
 
+## Local web dashboard
+
+The dashboard and MCP server have separate entry points. The local HTTP
+server binds to loopback and serves static files included in the package.
+There is no persistent dashboard service, extra MCP tool or session index.
+An observer uses `RuntimeManager` to discover existing Broker runtimes.
+It skips runtime file preparation and receives no route credentials. As in
+`list_agents`, an unsettled turn may require a writer-lock probe. The
+dashboard runs the probe in a disposable App Server and closes it immediately.
+
+Only the session summary goes to the web client. To open a thread, the
+client sends its Broker agent id. The server resolves the id from a fresh
+listing and checks the current route against the stored runtime before
+passing the thread UUID, workspace and access level to `codex resume`.
+The terminal inherits the runtime's `CODEX_HOME` and only the selected
+route's credentials. Codex owns transcript rendering and writer conflicts.
+This is a separate Codex process. The original App Server uses a private
+stdio connection, so a read-only snapshot cannot follow a running turn live.
+
+The editor uses Broker's configuration parser, preserves unknown fields
+and checks for concurrent changes before replacing a file. A trusted launcher
+may inject a `CredentialStore` into `runConsole` to list metadata, write or
+delete values and resolve a route for native Codex. The launcher supplies the
+same keys to the MCP server on startup. The optional Windows example lives
+outside the plugin and adds no runtime dependency.
+
 ## Upstream behaviour Broker depends on
 
 | Behaviour | Watched by |

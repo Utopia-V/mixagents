@@ -179,6 +179,58 @@ The Broker process expands the map in memory. Each App Server runtime receives
 only the credentials referenced by its route, and those variables are removed
 from model-generated shell commands.
 
+## Local web dashboard
+
+From the `packages/broker` source directory, use the same configuration and
+data directory as Broker. Install the development dependencies once.
+
+```bash
+npm ci
+npm run console
+```
+
+The dashboard opens in your browser. A global installation of the built npm
+package also provides `mixagents`. Installing the Codex plugin alone does
+not add shell commands. Use `--no-open` to print the private launch link, or
+`--lang en` and `--lang zh` to choose a language. Keep the link private.
+Press Ctrl+C in the launcher to stop the local server. Workers keep running.
+
+- **Sessions** refreshes every three seconds while the page is visible.
+  Filter by status or route and press `/` to search. Click a row to open
+  `codex resume` in a new terminal, with the thread UUID and its Broker
+  runtime as `CODEX_HOME`. Codex displays the conversation and handles
+  scrolling. The browser gets a title and metadata only.
+- **Routes** lets you create, edit, duplicate and delete routes and set the
+  default. The editor lists the policies supported by the running Broker.
+  A standalone terminal opens read-only without approval prompts if either
+  the original or current route depends on a parent session for authorization.
+- **API keys** lists aliases and their linked routes. With a writable credential
+  store you can add or replace values, or delete a key after unbinding it.
+  Otherwise use your launcher to manage values. Key status indicates local
+  presence only. Restart the Broker MCP server after editing its configuration
+  or credentials.
+
+Codex 0.179.0 shows a read-only snapshot when another process holds the
+thread, even after a turn has completed. This snapshot does not update live.
+Press `R` after the owner releases it to retry. Sending a new turn uses the
+original provider and may incur charges. If the workspace was deleted, the
+dashboard requests a read-only sandbox in an empty `resume-workspace` under
+the Broker data directory. Codex can append its screen reader preference and
+project trust records to `config.toml` without preventing resume. If the route
+configuration changes, a key is unavailable or workspace access is denied,
+the dashboard stops and reports which check failed.
+
+Opening a terminal requires a graphical desktop and a native `codex.exe` on
+Windows, Alacritty or xterm on Linux, or Alacritty in Applications on macOS.
+See the [security notes](SECURITY.md#stored-data) before sharing screenshots.
+
+The optional [Windows launcher](examples/windows/launch.cjs) demonstrates
+encrypted key storage using current-user DPAPI. After `npm run build`, run
+`node examples/windows/launch.cjs console` and configure your MCP host to
+run that same script with `server`. Use absolute paths in the host and the
+same private data directory for both. Use an uppercase alias ending in `_KEY`
+or `_TOKEN` and the exact HTTPS base URL of the route. See [security notes](SECURITY.md#stored-data).
+
 ## Use
 
 Name a route when the choice matters:

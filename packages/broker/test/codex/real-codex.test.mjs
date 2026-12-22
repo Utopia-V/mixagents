@@ -18,6 +18,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { startMockProvider } from "./mock-responses.mjs";
+import { loadConfig } from "../../plugin/mixagents-broker/dist/config.js";
+import { SessionReader } from "../../plugin/mixagents-broker/dist/console/sessions.js";
 
 const packageRoot = fileURLToPath(new URL("../..", import.meta.url));
 const serverPath = path.join(packageRoot, "plugin", "mixagents-broker", "dist", "server.js");
@@ -538,6 +540,29 @@ describe("two Broker processes on one data directory", () => {
     const waited = await observer.call("wait_agent", { agentIds: [held], timeoutMs: 1_500 });
     assert.equal(waited.timedOut, true);
     assert.equal(waited.agents[0].status, "running");
+  });
+
+  promise("the console can observe a live worker without provider credentials", async () => {
+    const environment = {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      HOME: shared.home,
+      USERPROFILE: shared.home,
+      TMPDIR: shared.home,
+    };
+    const config = await loadConfig(shared.configPath, environment);
+    const reader = new SessionReader(config, { environment });
+    try {
+      const before = mock.requests.length;
+      const { sessions, warnings } = await reader.list();
+      assert.deepEqual(warnings, []);
+      const session = sessions.find((candidate) => candidate.agentId === held);
+      assert.equal(session?.status, "running");
+      assert.match(session.title, /shared-held/);
+      assert.equal(mock.requests.length, before);
+    } finally {
+      await reader.close();
+    }
   });
 
   promise("another chat's send and interrupt_agent are refused as agent_owned_elsewhere", async () => {

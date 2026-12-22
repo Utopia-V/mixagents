@@ -276,10 +276,29 @@ export function parseConfig(
   configPath: string,
   environment = process.env,
 ): BrokerConfig {
+  const config = parseConfigDraft(input, configPath, environment);
+  if (config.routes.length === 0) {
+    throw new BrokerError("invalid_config", "Broker configuration needs at least one route");
+  }
+  return config;
+}
+
+// Keep the editor and the route validator on the same set of choices.
+export function routeAccessOptions(): string[] {
+  return [...ACCESS_VALUES];
+}
+
+// The editor may open an empty routes object before the first route exists.
+// Loading a server configuration and committing an edit still use parseConfig.
+export function parseConfigDraft(
+  input: unknown,
+  configPath: string,
+  environment = process.env,
+): BrokerConfig {
   if (!isRecord(input)) {
     throw new BrokerError("invalid_config", "Broker configuration must be an object");
   }
-  if (!isRecord(input.routes) || Object.keys(input.routes).length === 0) {
+  if (!isRecord(input.routes)) {
     throw new BrokerError("invalid_config", "Broker configuration needs at least one route");
   }
   const routes = Object.entries(input.routes).map(([id, value]) => parseRoute(id, value));

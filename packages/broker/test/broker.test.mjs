@@ -321,7 +321,7 @@ test("workspace realpath cannot escape an allowed root through a symlink", async
     const outside = path.join(app.root, "outside");
     const linked = path.join(app.workspace, "linked-outside");
     await mkdir(outside);
-    await symlink(outside, linked, "dir");
+    await symlink(outside, linked, process.platform === "win32" ? "junction" : "dir");
     await assert.rejects(
       app.broker.spawnAgent({
         route: "test-route",

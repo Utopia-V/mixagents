@@ -29,7 +29,8 @@
     "typescript": "5.9.3"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "console": "npm run build && node plugin/mixagents-broker/dist/console.js",
+    "build": "tsc -p tsconfig.json && node scripts/copy-web.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
     "test:codex": "npm run build && node --test --test-concurrency=1 test/codex/*.test.mjs",
