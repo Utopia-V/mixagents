@@ -107,6 +107,28 @@ After that process exits, they resume the thread in this one.
 
 ## Approvals and user input
 
+### Inherited routes
+
+`maxAccess: "inherit"` opts a route into Codex's experimental
+[sandbox metadata](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-mcp/README.md#sandbox-request-metadata).
+The host supplies `_meta` separately from model arguments. Broker recognizes
+only matching built-in local profiles. A custom restriction or an unknown
+profile makes the route unavailable. Never infer access from the process
+user, a root path, or the task.
+
+App Server provides the worker's execution sandbox. Wrapping the provider
+client itself in a network-restricted shell sandbox would also cut off its
+model connection and writes to its private Codex home. Broker requests
+the matching native mode and writable roots on start and resume, then checks
+the result before sending a turn. The MCP contract carries no approval policy,
+so inherited workers use `never` and cannot request additional permissions.
+
+The runtime identity includes the selected access and a digest of the calling
+thread, launcher and complete sandbox state. All operations, even listing
+and waiting, check the binding before a runtime can start or recover a thread.
+
+### Fixed routes
+
 Workers run with `approval_policy = "on-request"` inside the sandbox of their
 access level, `read-only` by default or `workspace-write` when the call asks
 for it and the route allows it. When a worker wants something its sandbox does
@@ -132,7 +154,8 @@ pending, Broker declines it and App Server reports the outcome to the worker.
 
 ## Workspace authorisation
 
-`cwd` is resolved to its canonical path. Broker accepts it inside a root the
+`cwd` is resolved to its canonical path. Inherited routes use the calling
+profile's roots directly without elicitation. Fixed routes accept it inside a root the
 MCP client advertises or a `workspaceRoots` entry in the configuration.
 Otherwise, if the host supports elicitation, Broker asks the user to approve
 that directory. The approval covers the directory and its descendants for the

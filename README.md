@@ -8,6 +8,8 @@
 
 Codex 原生的 subagent 沿用 parent 的 provider，无法为某个子任务单独换一个供应商。Broker 由一个 `$broker` Skill 和一个本地 MCP server 组成：你预先配置好 route，每条 route 指定 provider 和 model；派发子任务时，MCP server 按所选 route 启动独立的 Codex App Server worker，任务完成后把结果交回当前对话。
 
+如需让某条路线跟随当前 Codex 会话的沙箱权限，可为它设置 [`"maxAccess": "inherit"`](packages/broker/README.zh-CN.md#继承当前会话的沙箱)。完全访问会话派出的 worker 也能在工作区外修改文件。
+
 npm 包为 [`mixagents-broker`](https://www.npmjs.com/package/mixagents-broker)，通过本仓库的 marketplace 安装：
 
 ```bash

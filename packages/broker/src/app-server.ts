@@ -11,6 +11,7 @@ import { BROKER_VERSION } from "./version.js";
 import type {
   Access,
   AgentSnapshot,
+  HostPermissions,
   PendingInteraction,
   ProcessSpec,
   RouteConfig,
@@ -88,7 +89,7 @@ export function renderRuntimeConfig(route: RouteConfig): string {
   const lines = [
     `model = ${tomlString(route.model)}`,
     `model_provider = ${tomlString(route.provider)}`,
-    'approval_policy = "on-request"',
+    route.maxAccess === "inherit" ? 'approval_policy = "never"' : 'approval_policy = "on-request"',
   ];
   if (route.reasoningEffort) {
     lines.push(`model_reasoning_effort = ${tomlString(route.reasoningEffort)}`);
@@ -139,7 +140,7 @@ export function renderRuntimeConfig(route: RouteConfig): string {
   return lines.join("\n");
 }
 
-export function runtimeIdFor(route: RouteConfig, access: Access): string {
+export function runtimeIdFor(route: RouteConfig, access: Access, inherited?: HostPermissions): string {
   const fingerprint = createHash("sha256")
     .update(
       JSON.stringify(
@@ -152,12 +153,13 @@ export function runtimeIdFor(route: RouteConfig, access: Access): string {
           envHttpHeaders: route.envHttpHeaders,
           reasoningEffort: route.reasoningEffort ?? null,
           access,
+          inherited,
         }),
       ),
     )
     .digest("hex")
     .slice(0, 16);
-  const accessName = access === "read-only" ? "ro" : "rw";
+  const accessName = access === "danger-full-access" ? "full" : access === "read-only" ? "ro" : "rw";
   return `${route.id}-${accessName}-${fingerprint}`;
 }
 
@@ -495,7 +497,7 @@ export class AppServerRuntime extends EventEmitter {
             title: "MixAgents Broker",
             version: BROKER_VERSION,
           },
-          capabilities: null,
+          capabilities: this.spec.metadata.inherited ? { experimentalApi: true } : null,
         },
         15_000,
       );
@@ -528,6 +530,49 @@ export class AppServerRuntime extends EventEmitter {
     return this.#peer.request(method, params, timeoutMs);
   }
 
+  #permissionParams() {
+    const { inherited } = this.spec.metadata;
+    if (!inherited) return { approvalPolicy: "on-request", sandbox: this.access };
+    // MCP conveys the sandbox, not the parent's approval policy. Do not
+    // independently grant or request exceptions to that sandbox.
+    return {
+      approvalPolicy: "never",
+      sandbox: this.access,
+      ...(this.access === "workspace-write" && inherited.workspaceRoots.length
+        ? { runtimeWorkspaceRoots: inherited.workspaceRoots }
+        : {}),
+      ...(process.platform === "win32" && this.access === "workspace-write"
+        ? { config: { "windows.sandbox": "unelevated" } }
+        : {}),
+    };
+  }
+
+  #verifyPermissions(response: unknown) {
+    const { inherited } = this.spec.metadata;
+    if (!inherited) return;
+    const expected = {
+      "danger-full-access": "dangerFullAccess",
+      "workspace-write": "workspaceWrite",
+      "read-only": "readOnly",
+    }[this.access];
+    const sandbox = isRecord(response) ? response.sandbox : null;
+    if (isRecord(response) && response.approvalPolicy === "never" &&
+        isRecord(sandbox) && sandbox.type === expected) {
+      if (this.access === "danger-full-access") return;
+      if (sandbox.networkAccess === false) {
+        if (this.access === "read-only") return;
+        const roots = inherited.workspaceRoots.length ? inherited.workspaceRoots : [response.cwd];
+        const within = (value: unknown) => typeof value === "string" &&
+          roots.some((root) => typeof root === "string" && path.relative(root, value) === "");
+        if (Array.isArray(response.runtimeWorkspaceRoots) &&
+            response.runtimeWorkspaceRoots.length === roots.length &&
+            response.runtimeWorkspaceRoots.every(within) &&
+            Array.isArray(sandbox.writableRoots) && sandbox.writableRoots.every(within)) return;
+      }
+    }
+    throw new BrokerError("permission_mismatch", "App Server did not apply the inherited sandbox");
+  }
+
   async startAgent(task: string, cwd: string): Promise<AgentSnapshot> {
     await this.start();
     const response = await this.#request("thread/start", {
@@ -535,13 +580,13 @@ export class AppServerRuntime extends EventEmitter {
       modelProvider: this.route.provider,
       allowProviderModelFallback: false,
       cwd,
-      approvalPolicy: "on-request",
-      sandbox: this.access,
+      ...this.#permissionParams(),
       serviceName: "mixagents_broker",
       developerInstructions:
         "You are a Broker-managed worker. Complete the assigned task in the supplied workspace and return a concise final result to the controller. Do not spawn subagents or invoke Broker.",
       ephemeral: false,
     });
+    this.#verifyPermissions(response);
     const thread = threadFromResult(response);
     const effectiveProvider =
       isRecord(response) && typeof response.modelProvider === "string"
@@ -628,7 +673,9 @@ export class AppServerRuntime extends EventEmitter {
         threadId,
         model: this.route.model,
         modelProvider: this.route.provider,
+        ...(this.spec.metadata.inherited ? this.#permissionParams() : {}),
       });
+      this.#verifyPermissions(response);
       const thread = threadFromResult(response);
       if (thread.modelProvider && thread.modelProvider !== this.route.provider) {
         throw new BrokerError(
@@ -854,6 +901,12 @@ export class AppServerRuntime extends EventEmitter {
       );
     }
     agent.lastHeardAt = Date.now();
+    if (this.spec.metadata.inherited && (
+      method.endsWith("/requestApproval") || method === "execCommandApproval" ||
+      method === "applyPatchApproval"
+    )) {
+      throw new BrokerError("access_denied", "Inherited workers cannot request sandbox exceptions");
+    }
     return new Promise((resolve, reject) => {
       agent.interactions.push({
         method,
@@ -928,8 +981,8 @@ export class RuntimeManager {
     this.#environment = environment;
   }
 
-  async forRoute(route: RouteConfig, access: Access): Promise<AppServerRuntime> {
-    const runtimeId = runtimeIdFor(route, access);
+  async forRoute(route: RouteConfig, access: Access, inherited?: HostPermissions): Promise<AppServerRuntime> {
+    const runtimeId = runtimeIdFor(route, access, inherited);
     const existing = this.#runtimes.get(runtimeId);
     if (existing) {
       return existing;
@@ -939,6 +992,7 @@ export class RuntimeManager {
       version: 1,
       runtimeId,
       access,
+      ...(inherited ? { inherited } : {}),
       route,
       createdAt: new Date().toISOString(),
     };
@@ -1018,9 +1072,11 @@ export class RuntimeManager {
     if (
       metadata.version !== 1 ||
       metadata.runtimeId !== runtimeId ||
-      (metadata.access !== "read-only" && metadata.access !== "workspace-write") ||
+      (metadata.access !== "read-only" && metadata.access !== "workspace-write" &&
+        !(metadata.access === "danger-full-access" && metadata.inherited?.access === metadata.access)) ||
       !metadata.route ||
-      runtimeIdFor(metadata.route, metadata.access) !== runtimeId
+      (metadata.route.maxAccess === "inherit") !== !!metadata.inherited ||
+      runtimeIdFor(metadata.route, metadata.access, metadata.inherited) !== runtimeId
     ) {
       throw new BrokerError("invalid_runtime", `Runtime metadata ${runtimeId} is invalid`);
     }

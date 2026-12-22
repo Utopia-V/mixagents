@@ -29,7 +29,8 @@ provider and returns its final text to you.
    and all of `task` goes to the provider, so include what the work needs and
    no more.
 6. Call `mcp__broker__spawn_agent` with the route, the task and the
-   workspace's absolute path as `cwd`. For a workspace that is not
+   workspace's absolute path as `cwd`. On an `inherit` route, omit `access`
+   to follow the current sandbox. On a fixed route, for a workspace that is not
    preauthorised, the host asks the user to allow it. That prompt is how the
    user controls where workers go, so after a decline wait for their direction,
    and leave `workspaceRoots` in the configuration to them.
@@ -69,13 +70,20 @@ reporting them as fact.
 
 ## Access
 
-Workers are read-only unless you pass `access: "workspace-write"`, which the
+If `maxAccess` is `inherit`, check `effectiveAccess` in `routes`. Full access
+allows commands and writes outside the workspace without confirmation.
+Omit `access` by default. You may explicitly narrow a task to `read-only`
+or `workspace-write`. If `permissionError` is `inheritance_unavailable`,
+report that the host provided no supported sandbox. Do not retry with
+broader permissions. Use the same calling thread and sandbox for follow-ups.
+
+On fixed routes workers are read-only unless you pass `access: "workspace-write"`, which the
 route must allow; ask for it only when the task is to change files. Workers
 edit the workspace directly, alongside you and each other, so give concurrent
 writers separate files or run them one after another, or create a Codex
 worktree first and pass it as `cwd`.
 
-When a worker asks to run a command or make a change its sandbox does not
+When a worker on a fixed route asks to run a command or make a change its sandbox does not
 allow, the user gets an approval prompt while you are in `wait_agent`, and
 approving runs that request outside the sandbox. Credentials come from the
 environment Codex was started with, never from tool arguments; if a route is

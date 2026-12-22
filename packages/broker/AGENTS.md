@@ -24,7 +24,10 @@ A few things must stay true:
   keys, and they are filtered out of worker shell commands. They never travel
   through tool arguments, assignments or model context, where a model sees
   them and a provider may log them.
-- Workers are read-only unless the call asks for `workspace-write` and the
+- An `inherit` route accepts authority only from the calling host's sandbox
+  metadata. Never accept a full-access grant from tool arguments. Check
+  the authority binding before recovering or reusing any worker.
+- On fixed routes workers are read-only unless the call asks for `workspace-write` and the
   route allows it. An approved command or file change runs outside the
   worker's sandbox, and the approval prompt in `src/interactions.ts` says so.
 

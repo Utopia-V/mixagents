@@ -1,10 +1,12 @@
 import type { JsonRpcId } from "./jsonrpc.js";
 import { JsonLinePeer } from "./jsonrpc.js";
 import { Broker } from "./broker.js";
+import { hostPermissions } from "./permissions.js";
 import { BrokerError, errorMessage } from "./errors.js";
 import { resolveWorkspace } from "./config.js";
 import type {
   AgentSnapshot,
+  HostPermissions,
   JsonObject,
   JsonValue,
   ProcessSpec,
@@ -85,12 +87,12 @@ const TOOLS: ToolDefinition[] = [
         cwd: {
           type: "string",
           description:
-            "Absolute working directory. Broker uses a preauthorized root or asks the host to approve it for this connection.",
+            "Absolute working directory. Inherited routes use the calling session's permissions. Fixed routes use workspace authorization.",
         },
         access: {
           type: "string",
-          enum: ["read-only", "workspace-write"],
-          default: "read-only",
+          enum: ["inherit", "read-only", "workspace-write"],
+          description: "Omit to follow the calling session on inherit routes or default to read-only on fixed routes. Explicit access cannot raise the limit.",
         },
       },
       required: ["route", "task", "cwd"],
@@ -321,7 +323,10 @@ export class BrokerMcpServer {
       this.#initialized = true;
       return {
         protocolVersion: negotiatedVersion,
-        capabilities: { tools: { listChanged: false } },
+        capabilities: {
+          tools: { listChanged: false },
+          experimental: { "codex/sandbox-state": {} },
+        },
         serverInfo: {
           name: "mixagents-broker",
           title: "MixAgents Broker",
@@ -365,13 +370,14 @@ export class BrokerMcpServer {
     this.#activeCalls.set(requestId, controller);
     try {
       const broker = await this.#getBroker();
+      const host = hostPermissions(params._meta);
       switch (params.name) {
         case "routes":
-          return toolSuccess({ routes: broker.routes() });
+          return toolSuccess({ routes: broker.routes(host) });
         case "spawn_agent":
-          return toolSuccess(await this.#spawnAgent(broker, args, controller.signal));
+          return toolSuccess(await this.#spawnAgent(broker, args, controller.signal, host));
         case "send":
-          return toolSuccess(await broker.send(args.agentId, args.message));
+          return toolSuccess(await broker.send(args.agentId, args.message, host));
         case "wait_agent":
           const waitOptions: {
             signal: AbortSignal;
@@ -381,12 +387,12 @@ export class BrokerMcpServer {
             waitOptions.elicit = (request) => this.#elicit(request);
           }
           return toolSuccess(
-            await broker.waitAgents(args.agentIds, args.timeoutMs, waitOptions),
+            await broker.waitAgents(args.agentIds, args.timeoutMs, waitOptions, host),
           );
         case "interrupt_agent":
-          return toolSuccess(await broker.interruptAgent(args.agentId));
+          return toolSuccess(await broker.interruptAgent(args.agentId, host));
         case "list_agents":
-          return toolSuccess({ agents: await broker.listAgents() });
+          return toolSuccess({ agents: await broker.listAgents(host) });
         default:
           throw new McpRequestError(-32602, `Unknown tool ${params.name}`);
       }
@@ -420,7 +426,12 @@ export class BrokerMcpServer {
     broker: Broker,
     args: UnknownRecord,
     signal: AbortSignal,
+    host?: HostPermissions,
   ): Promise<AgentSnapshot> {
+    if (broker.config.routes.some((route) => route.id === args.route && route.maxAccess === "inherit")) {
+      const { route, task, cwd, access } = args;
+      return broker.spawnAgent({ route, task, cwd, access }, host);
+    }
     const advertisedRoots = await this.#clientRoots();
     const clientRoots = [...advertisedRoots, ...this.#approvedWorkspaceRoots];
     try {

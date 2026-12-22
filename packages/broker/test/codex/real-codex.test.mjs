@@ -17,6 +17,8 @@ import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { parseAgentId } from "../../plugin/mixagents-broker/dist/app-server.js";
+import { JsonLinePeer } from "../../plugin/mixagents-broker/dist/jsonrpc.js";
 import { startMockProvider } from "./mock-responses.mjs";
 
 const packageRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -126,7 +128,7 @@ class McpClient {
 
 // Writes a two-route Broker configuration. Both routes point at the mock, on
 // different base paths, so every request shows which route sent it.
-async function prepareInstallation(mock) {
+async function prepareInstallation(mock, maxAccess = "read-only") {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "mixagents-broker-codex-")));
   const installation = {
     root,
@@ -150,14 +152,14 @@ async function prepareInstallation(mock) {
       model: route.model,
       baseUrl: `${mock.origin}/${id}/v1`,
       envKey: route.key,
-      maxAccess: "read-only",
+      maxAccess,
     };
   }
   await writeFile(
     installation.configPath,
     `${JSON.stringify(
       {
-        workspaceRoots: [installation.workspace],
+        workspaceRoots: maxAccess === "inherit" ? [] : [installation.workspace],
         dataDir: installation.dataDir,
         codexBin,
         routes,
@@ -170,9 +172,7 @@ async function prepareInstallation(mock) {
   return installation;
 }
 
-// Starts one Broker MCP server over an installation. Two servers over one
-// installation share its data directory.
-async function launchBroker(installation) {
+function testEnvironment(installation) {
   const environment = {
     PATH: process.env.PATH,
     LANG: process.env.LANG ?? "C.UTF-8",
@@ -197,8 +197,29 @@ async function launchBroker(installation) {
   for (const name of Object.keys(environment)) {
     if (environment[name] === undefined) delete environment[name];
   }
+  return environment;
+}
+
+async function stopProcess(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.stdin.end();
+  await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      resolve();
+    }, 5_000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+// Starts one Broker MCP server over an installation. Two servers over one
+// installation share its data directory.
+async function launchBroker(installation) {
   const child = spawn(process.execPath, [serverPath], {
-    env: environment,
+    env: testEnvironment(installation),
     stdio: ["pipe", "pipe", "pipe"],
   });
   const stderr = [];
@@ -240,20 +261,7 @@ async function launchBroker(installation) {
       const result = await call("wait_agent", { agentIds: [agentId], timeoutMs: WAIT_MS });
       return result.agents[0];
     },
-    async close() {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      child.stdin.end();
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          child.kill();
-          resolve();
-        }, 5_000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    },
+    close: () => stopProcess(child),
   };
   openBrokers.add(handle);
   return handle;
@@ -492,6 +500,98 @@ describe("Broker restart on the same data directory", () => {
       `recovery must not call the provider:\n${describeRequests(mock.requests.slice(providerRequests))}`,
     );
   });
+});
+
+// Only the real host can prove that Codex supplies the calling thread's
+// sandbox to Broker. Never synthesize MCP metadata or pass access here.
+describe("Broker registered with a Codex host", () => {
+  let installed;
+  let child;
+  let host;
+  const interactions = [];
+
+  before(async () => {
+    installed = await prepareInstallation(mock, "inherit");
+    const env = testEnvironment(installed);
+    await writeFile(
+      path.join(installed.codexHome, "config.toml"),
+      `model = "mock-host"
+model_provider = "mock"
+[model_providers.mock]
+name = "Mock"
+base_url = "${mock.origin}/host/v1"
+wire_api = "responses"
+${process.platform === "win32" ? '[windows]\nsandbox = "unelevated"' : ""}
+[mcp_servers.broker]
+command = ${JSON.stringify(process.execPath)}
+args = ${JSON.stringify([serverPath])}
+env_vars = [
+  "MIXAGENTS_BROKER_CONFIG", "MIXAGENTS_BROKER_CREDENTIALS_JSON",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+]
+`,
+    );
+    child = spawn(codexBin, ["app-server", "--stdio"], {
+      cwd: installed.workspace,
+      env,
+      stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    host = new JsonLinePeer(child.stdout, child.stdin, "host", { bareMessages: true });
+    host.setRequestHandler(async (method) => {
+      interactions.push(method);
+      throw new Error(`Unexpected interaction: ${method}`);
+    });
+    host.start();
+    await host.request("initialize", {
+      clientInfo: { name: "broker-host-check", version: "1" },
+      capabilities: { experimentalApi: true },
+    });
+    host.notify("initialized");
+  });
+
+  after(async () => {
+    if (child) await stopProcess(child);
+    if (installed) await rm(installed.root, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  for (const sandbox of ["danger-full-access", "workspace-write", "read-only"]) {
+    promise(`omitting access inherits the host thread's ${sandbox} sandbox`, async () => {
+      const cwd = installed.workspace;
+      const { thread } = await host.request("thread/start", {
+        cwd, sandbox, approvalPolicy: "never",
+        ...(sandbox === "workspace-write" ? { runtimeWorkspaceRoots: [cwd, installed.home] } : {}),
+      });
+      async function call(tool, args = {}) {
+        const result = await host.request(
+          "mcpServer/tool/call",
+          { threadId: thread.id, server: "broker", tool, arguments: args },
+          WAIT_MS + 10_000,
+        );
+        assert.ok(!result.isError, `${tool}: ${JSON.stringify(result.content)}`);
+        return result.structuredContent;
+      }
+
+      const { routes } = await call("routes");
+      const route = routes.find((item) => item.id === "alpha");
+      assert.ok(route, "route alpha is missing from routes");
+      assert.equal(route.maxAccess, "inherit");
+      assert.equal(route.effectiveAccess, sandbox);
+      const { agentId } = await call("spawn_agent", {
+        route: route.id,
+        cwd,
+        task: `Reply once. [[reply:${sandbox}]]`,
+      });
+      const { agents } = await call("wait_agent", { agentIds: [agentId], timeoutMs: WAIT_MS });
+      assert.equal(agents[0].status, "completed", JSON.stringify(agents));
+      assert.equal(agents[0].output, `mock final: ${sandbox}`);
+      assert.deepEqual(interactions, []);
+
+      const { runtimeId } = parseAgentId(agentId);
+      const metadata = path.join(installed.dataDir, "runtimes", runtimeId, "runtime.json");
+      assert.equal(JSON.parse(await readFile(metadata, "utf8")).access, sandbox);
+    });
+  }
 });
 
 // Two Codex chats each start their own Broker over one data directory. The

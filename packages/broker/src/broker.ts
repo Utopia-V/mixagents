@@ -1,6 +1,7 @@
 import type { EventEmitter } from "node:events";
+import { isDeepStrictEqual } from "node:util";
 
-import { RuntimeManager } from "./app-server.js";
+import { RuntimeManager, runtimeIdFor, type AppServerRuntime } from "./app-server.js";
 import {
   loadConfig,
   materializeCredentialEnvironment,
@@ -11,9 +12,11 @@ import {
 } from "./config.js";
 import { BrokerError } from "./errors.js";
 import { resolveInteraction, type Elicitor } from "./interactions.js";
+import { inheritedWorkspace } from "./permissions.js";
 import type {
   AgentSnapshot,
   BrokerConfig,
+  HostPermissions,
   ProcessSpec,
   RouteView,
   WaitResult,
@@ -121,8 +124,38 @@ export class Broker {
     return new Broker(config, { ...options, environment });
   }
 
-  routes(): RouteView[] {
-    return this.config.routes.map((route) => routeView(route, this.config, this.#environment));
+  routes(host?: HostPermissions): RouteView[] {
+    return this.config.routes.map((route) => {
+      const view = routeView(route, this.config, this.#environment);
+      if (route.maxAccess === "inherit") {
+        if (host) view.effectiveAccess = host.access;
+        else {
+          view.available = false;
+          view.permissionError = "inheritance_unavailable";
+        }
+      }
+      return view;
+    });
+  }
+
+  // Looking up a foreign worker can trigger thread/resume, even in wait/list.
+  // Check both cached and on-disk runtimes before starting any process.
+  #allowed(runtime: AppServerRuntime, host?: HostPermissions): boolean {
+    const { inherited } = runtime.spec.metadata;
+    const route = this.config.routes.find((r) => r.id === runtime.route.id);
+    if (!inherited) return route?.maxAccess !== "inherit";
+    if (!host || route?.maxAccess !== "inherit" || !isDeepStrictEqual(host, inherited)) return false;
+    if (runtime.access === "danger-full-access" && host.access !== runtime.access) return false;
+    if (host.access === "read-only" && runtime.access !== host.access) return false;
+    return runtime.runtimeId === runtimeIdFor(route, runtime.access, host);
+  }
+
+  async #forAgent(agentId: string, host?: HostPermissions) {
+    const target = await this.#runtimes.forAgent(agentId);
+    if (!this.#allowed(target.runtime, host)) {
+      throw new BrokerError("access_denied", "Worker belongs to a different session or permission profile");
+    }
+    return target;
   }
 
   async spawnAgent(input: {
@@ -131,7 +164,7 @@ export class Broker {
     cwd: unknown;
     access?: unknown;
     clientRoots?: string[];
-  }): Promise<AgentSnapshot> {
+  }, host?: HostPermissions): Promise<AgentSnapshot> {
     const routeId = nonEmptyString(input.route, "route");
     const task = nonEmptyString(input.task, "task");
     const cwdInput = nonEmptyString(input.cwd, "cwd");
@@ -143,30 +176,29 @@ export class Broker {
         `Route ${route.id} is missing environment variables: ${view.missingEnvironment.join(", ")}`,
       );
     }
-    const access = requireAccess(route, input.access);
-    const cwd = await validateWorkspace(
-      cwdInput,
-      this.config.workspaceRoots,
-      input.clientRoots ?? [],
-    );
-    const runtime = await this.#runtimes.forRoute(route, access);
+    const inherited = route.maxAccess === "inherit" ? host : undefined;
+    const access = requireAccess(route, input.access, inherited);
+    const cwd = inherited
+      ? await inheritedWorkspace(cwdInput, inherited)
+      : await validateWorkspace(cwdInput, this.config.workspaceRoots, input.clientRoots ?? []);
+    const runtime = await this.#runtimes.forRoute(route, access, inherited);
     return runtime.startAgent(task, cwd);
   }
 
-  async send(agentIdInput: unknown, messageInput: unknown): Promise<AgentSnapshot> {
+  async send(agentIdInput: unknown, messageInput: unknown, host?: HostPermissions): Promise<AgentSnapshot> {
     const agentId = nonEmptyString(agentIdInput, "agentId");
     const message = nonEmptyString(messageInput, "message");
-    const { runtime, threadId } = await this.#runtimes.forAgent(agentId);
+    const { runtime, threadId } = await this.#forAgent(agentId, host);
     return runtime.send(threadId, message);
   }
 
-  async interruptAgent(agentIdInput: unknown): Promise<{
+  async interruptAgent(agentIdInput: unknown, host?: HostPermissions): Promise<{
     previousStatus: AgentSnapshot["status"];
     agent: AgentSnapshot;
     providerMayContinue: boolean;
   }> {
     const agentId = nonEmptyString(agentIdInput, "agentId");
-    const { runtime, threadId } = await this.#runtimes.forAgent(agentId);
+    const { runtime, threadId } = await this.#forAgent(agentId, host);
     let interaction = runtime.takeInteraction(threadId);
     while (interaction) {
       await resolveInteraction(interaction);
@@ -183,6 +215,7 @@ export class Broker {
     agentIdsInput: unknown,
     timeoutInput: unknown,
     options: { elicit?: Elicitor; signal?: AbortSignal } = {},
+    host?: HostPermissions,
   ): Promise<WaitResult> {
     if (
       !Array.isArray(agentIdsInput) ||
@@ -195,7 +228,7 @@ export class Broker {
     const agentIds = [...new Set(agentIdsInput as string[])];
     const timeoutMs = waitTimeout(timeoutInput);
     const targets: WaitTarget[] = await Promise.all(
-      agentIds.map(async (agentId) => this.#runtimes.forAgent(agentId)),
+      agentIds.map(async (agentId) => this.#forAgent(agentId, host)),
     );
     const deadline = Date.now() + timeoutMs;
     const liveOwners = new Set<string>();
@@ -249,8 +282,8 @@ export class Broker {
     }
   }
 
-  async listAgents(): Promise<AgentSnapshot[]> {
-    const runtimes = await this.#runtimes.all();
+  async listAgents(host?: HostPermissions): Promise<AgentSnapshot[]> {
+    const runtimes = (await this.#runtimes.all()).filter((r) => this.#allowed(r, host));
     const groups = await Promise.all(
       runtimes.map(async (runtime) =>
         (await runtime.listThreads()).map((thread) => ({ runtime, threadId: thread.id })),

@@ -2,7 +2,15 @@ export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
 
-export type Access = "read-only" | "workspace-write";
+export type RouteAccess = "read-only" | "workspace-write" | "inherit";
+export type Access = Exclude<RouteAccess, "inherit"> | "danger-full-access";
+
+/** Obtained from the MCP host on this call, never from tool arguments. */
+export interface HostPermissions {
+  binding: string;
+  access: Access;
+  workspaceRoots: string[];
+}
 export type AgentStatus =
   | "starting"
   | "running"
@@ -30,7 +38,7 @@ export interface RouteConfig {
   envKey?: string;
   envHttpHeaders: Record<string, string>;
   tags: string[];
-  maxAccess: Access;
+  maxAccess: RouteAccess;
   reasoningEffort?: ReasoningEffort;
 }
 
@@ -52,7 +60,9 @@ export interface RouteView {
   tags: string[];
   available: boolean;
   missingEnvironment: string[];
-  maxAccess: Access;
+  maxAccess: RouteAccess;
+  effectiveAccess?: Access;
+  permissionError?: string;
   default: boolean;
 }
 
@@ -76,6 +86,7 @@ export interface RuntimeMetadata {
   version: 1;
   runtimeId: string;
   access: Access;
+  inherited?: HostPermissions;
   route: RouteConfig;
   createdAt: string;
 }

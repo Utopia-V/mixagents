@@ -32,7 +32,7 @@ rather than a command that stays in shell history.
 
 ## Workspace authorisation
 
-Broker starts a worker only in a directory the user has allowed: a root the
+For fixed routes, Broker starts a worker only in a directory the user has allowed: a root the
 MCP client advertises, a `workspaceRoots` entry in `broker.json`, or a
 directory the user approves when Broker asks. That approval covers the
 directory's canonical path and its descendants for the current MCP connection,
@@ -45,7 +45,21 @@ provider's reach.
 
 ## Sandbox and approvals
 
-Workers run in Codex's `read-only` sandbox unless the call asks for
+An operator who sets `maxAccess` to `inherit` on a route delegates the
+calling Codex sandbox to that provider. Only use this with trusted local
+stdio clients and trusted providers. A full-access caller can start an
+unsandboxed worker, which can run commands, read sensitive files and modify
+files outside the project without a directory prompt. The built-in read-only
+profile also allows reads outside the workspace.
+
+The local MCP client supplies authority on each tool call. A client that can
+forge the transport can impersonate the host. Do not expose the server to
+untrusted clients. Inherited workers use `approvalPolicy: "never"` and do
+not request additional permissions. Another thread or a changed sandbox
+cannot resume or control them through Broker. Other programs running as
+the same OS user can still access local history.
+
+Workers on fixed routes run in Codex's `read-only` sandbox unless the call asks for
 `workspace-write` and the route's `maxAccess` allows it. A `workspace-write`
 worker edits the workspace directly; Broker does not merge or revert its
 changes.

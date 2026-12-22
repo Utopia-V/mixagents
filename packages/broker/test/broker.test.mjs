@@ -75,6 +75,44 @@ async function harness(routeOverrides = {}, extraRoutes = {}) {
   };
 }
 
+test("a restarted Broker checks the issuing sandbox before resuming an inherited worker", async () => {
+  const app = await harness({ maxAccess: "inherit" });
+  const host = { binding: "same-session", access: "workspace-write", workspaceRoots: [app.workspace] };
+  let restored;
+  try {
+    const { agentId } = await app.broker.spawnAgent(
+      { route: "test-route", task: "first", cwd: app.workspace }, host,
+    );
+    await app.broker.waitAgents([agentId], 2000, {}, host);
+    await app.broker.close();
+    restored = await Broker.create(app.options);
+    assert.deepEqual(await restored.listAgents(), []);
+    await assert.rejects(
+      restored.send(agentId, "wrong session", { ...host, binding: "other-session" }),
+      { code: "access_denied" },
+    );
+    await restored.send(agentId, "second", host);
+    const { agents } = await restored.waitAgents([agentId], 2000, {}, host);
+    assert.equal(agents[0].status, "completed");
+    assert.match(agents[0].output, /second/);
+  } finally {
+    await restored?.close();
+    await app.close();
+  }
+});
+
+test("inherited workers reject a wider sandbox returned by App Server before turn/start", async () => {
+  const app = await harness({ maxAccess: "inherit", model: "force-wider-sandbox" });
+  try {
+    await assert.rejects(app.broker.spawnAgent(
+      { route: "test-route", task: "must not run", cwd: app.workspace },
+      { binding: "parent", access: "read-only", workspaceRoots: [] },
+    ), { code: "permission_mismatch" });
+  } finally {
+    await app.close();
+  }
+});
+
 test("routes are offline and expose the effective provider", async () => {
   const app = await harness();
   try {
