@@ -158,6 +158,48 @@ object，key 与 route 中引用的环境变量名对应：
 Broker 只在内存中展开凭据映射。每个 App Server runtime 只获得当前 route 引用的凭据，
 模型生成的 shell command 不会继承这些变量。
 
+## 本地网页展示台
+
+在 `packages/broker` 目录中运行以下命令。首次使用先安装依赖。展示台需要与
+Broker 使用相同的配置和数据目录。
+
+```bash
+npm ci
+npm run console
+```
+
+启动后自动打开浏览器。若全局安装了构建后的 npm 包，也可以直接执行 `mixagents`。
+仅安装 Codex 插件不会添加终端命令。用 `--no-open` 打印私有启动链接，用
+`--lang zh` 或 `--lang en` 选择语言。请勿分享启动链接。在启动窗口按 Ctrl+C
+停止展示台，不影响 Broker 任务。
+
+- **子会话** 在页面可见时每三秒刷新一次。按状态或方案筛选，按 `/` 搜索。
+  点击会话会在新终端中执行 `codex resume`，使用原线程 UUID 和对应的
+  Broker 运行目录作为 `CODEX_HOME`。会话正文和滚动由原生 Codex 处理，
+  网页仅获取标题和元数据。
+- **方案** 支持新建、编辑、复制、设为默认和删除。权限选项由运行中的 Broker 提供。
+  若原方案或当前方案需要父会话授权，独立终端会以只读方式打开，且不申请额外权限。
+- **API 密钥** 显示凭据名称和关联方案。可写凭据库支持新增、替换和解绑后
+  删除密钥。其他情况下由启动器管理密钥值。本地记录不代表供应商已验证密钥。
+  修改方案或凭据后重启 Broker MCP server。
+
+原进程持有会话时，即使该轮任务已经完成，Codex 0.179.0 也会打开只读快照。
+快照不会实时刷新。原进程释放后按 `R` 可重试。继续发消息会使用原供应商，
+可能产生费用。原工作目录已删除时，展示台会在 Broker 数据目录下的空目录
+`resume-workspace` 中请求只读沙箱。Codex 在 `config.toml` 末尾保存的屏幕阅读器
+检测结果和项目信任记录不影响重新打开。原方案运行配置变更、密钥不可用或工作目录
+受限时，展示台会停止启动并提示相应原因。
+
+打开新终端需要图形桌面。Windows 使用原生 `codex.exe`，Linux 需要 Alacritty
+或 xterm，macOS 需要将 Alacritty 安装在 Applications 目录。分享截图前请阅读
+[安全说明](SECURITY.md#stored-data)。
+
+可选的 [Windows 启动器](examples/windows/launch.cjs) 使用当前用户的 DPAPI 加密保存密钥。
+执行 `npm run build` 后，用 `node examples/windows/launch.cjs console` 打开展示台，
+并在 MCP 客户端中用 Node 和脚本的绝对路径启动同一脚本，参数改为 `server`。
+两者应使用相同的私有数据目录。密钥名称使用大写并以 `_KEY` 或 `_TOKEN` 结尾，
+HTTPS 地址须与方案一致。详见[安全说明](SECURITY.md#stored-data)。
+
 ## 使用
 
 需要指定供应商时直接写 route：

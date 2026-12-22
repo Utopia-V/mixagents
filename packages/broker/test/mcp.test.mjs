@@ -377,12 +377,13 @@ test("a client without elicitation must use a preauthorized workspace root", asy
 });
 
 test("workspace approval stays bound to the canonical directory", async () => {
+  const linkType = process.platform === "win32" ? "junction" : "dir";
   let link;
   let alternate;
   const app = await launchServer({
     onElicitation: async () => {
       await unlink(link);
-      await symlink(alternate, link, "dir");
+      await symlink(alternate, link, linkType);
       return approve();
     },
   });
@@ -392,7 +393,7 @@ test("workspace approval stays bound to the canonical directory", async () => {
     link = path.join(app.root, "workspace-link");
     await mkdir(approved);
     await mkdir(alternate);
-    await symlink(approved, link, "dir");
+    await symlink(approved, link, linkType);
     const canonical = await realpath(approved);
 
     const spawned = await spawnAgent(app.client, link, "report cwd");

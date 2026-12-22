@@ -3,6 +3,9 @@
   "version": "0.2.0",
   "description": "Run Codex subagents across configured model providers",
   "type": "module",
+  "bin": {
+    "mixagents": "dist/console.js"
+  },
   "license": "MIT",
   "keywords": [
     "codex",

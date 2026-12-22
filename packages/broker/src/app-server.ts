@@ -22,11 +22,13 @@ import type {
 const RUNTIME_METADATA_FILE = "runtime.json";
 const RUNTIME_CONFIG_FILE = "config.toml";
 const AGENT_PREFIX = "broker";
+const OBSERVER_TIMEOUT_MS = 5_000;
 
 interface RuntimeSpec {
   metadata: RuntimeMetadata;
   directory: string;
   process: ProcessSpec;
+  observer?: boolean;
 }
 
 interface InternalAgent {
@@ -183,10 +185,11 @@ export function parseAgentId(agentId: string): { runtimeId: string; threadId: st
   return { runtimeId: parts[1], threadId: parts[2] };
 }
 
-function filteredChildEnvironment(
+export function filteredChildEnvironment(
   route: RouteConfig,
   runtimeDirectory: string,
   environment: NodeJS.ProcessEnv,
+  observer = false,
 ): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = { CODEX_HOME: runtimeDirectory };
   const safeNames = [
@@ -247,6 +250,15 @@ function filteredChildEnvironment(
     ...(route.envKey ? [route.envKey] : []),
     ...Object.values(route.envHttpHeaders),
   ];
+  if (observer) {
+    const excluded = new Set(credentialNames.map((name) => name.toUpperCase()));
+    for (const name of Object.keys(result)) {
+      if (name !== "CODEX_HOME" && (/_PROXY$/i.test(name) || excluded.has(name.toUpperCase()))) {
+        delete result[name];
+      }
+    }
+    return result;
+  }
   for (const name of credentialNames) {
     const value = environmentValue(environment, name);
     if (value) {
@@ -399,7 +411,7 @@ export class AppServerRuntime extends EventEmitter {
     }
   }
 
-  async #startProcess(): Promise<void> {
+  async #prepareDirectory(): Promise<void> {
     await mkdir(this.spec.directory, { recursive: true, mode: 0o700 });
     await chmod(this.spec.directory, 0o700).catch(() => undefined);
     await atomicWrite(
@@ -416,7 +428,12 @@ export class AppServerRuntime extends EventEmitter {
     await chmod(path.join(this.spec.directory, RUNTIME_METADATA_FILE), 0o600).catch(
       () => undefined,
     );
+  }
 
+  async #startProcess(): Promise<void> {
+    if (!this.spec.observer) {
+      await this.#prepareDirectory();
+    }
     const args = [
       ...this.spec.process.prefixArgs,
       "app-server",
@@ -435,7 +452,12 @@ export class AppServerRuntime extends EventEmitter {
       this.#environment,
     );
     const child = spawn(invocation.command, invocation.args, {
-      env: filteredChildEnvironment(this.route, this.spec.directory, this.#environment),
+      env: filteredChildEnvironment(
+        this.route,
+        this.spec.directory,
+        this.#environment,
+        this.spec.observer,
+      ),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
@@ -456,7 +478,7 @@ export class AppServerRuntime extends EventEmitter {
     }
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
-      if (this.#environment.MIXAGENTS_BROKER_DEBUG === "1") {
+      if (!this.spec.observer && this.#environment.MIXAGENTS_BROKER_DEBUG === "1") {
         process.stderr.write(`[broker:${this.runtimeId}] ${chunk}`);
       }
     });
@@ -481,8 +503,10 @@ export class AppServerRuntime extends EventEmitter {
     const peer = new JsonLinePeer(child.stdout, child.stdin, `app-${this.runtimeId}`, {
       bareMessages: true,
     });
-    peer.setRequestHandler((method, params) => this.#queueServerRequest(method, params));
-    peer.setNotificationHandler((method, params) => this.#handleNotification(method, params));
+    if (!this.spec.observer) {
+      peer.setRequestHandler((method, params) => this.#queueServerRequest(method, params));
+      peer.setNotificationHandler((method, params) => this.#handleNotification(method, params));
+    }
     peer.start();
     this.#peer = peer;
 
@@ -497,7 +521,7 @@ export class AppServerRuntime extends EventEmitter {
           },
           capabilities: null,
         },
-        15_000,
+        this.spec.observer ? OBSERVER_TIMEOUT_MS : 15_000,
       );
       peer.notify("initialized", {});
     } catch (error) {
@@ -516,16 +540,29 @@ export class AppServerRuntime extends EventEmitter {
     this.#peer?.close(new Error("Broker is stopping"));
     this.#peer = undefined;
     if (this.#child && this.#child.exitCode === null) {
-      this.#child.kill();
+      const child = this.#child;
+      if (this.spec.observer) {
+        // A successful lock probe must release its writer before we return.
+        // Close stdin too, in case Codex runs behind a Windows command shim.
+        const exited = once(child, "exit");
+        child.stdin.end();
+        const timer = setTimeout(() => child.kill("SIGKILL"), 1_000);
+        await exited.finally(() => clearTimeout(timer));
+      } else {
+        child.kill();
+      }
     }
     this.#child = undefined;
   }
 
   #request(method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
+    if (this.spec.observer && !["thread/list", "thread/read", "thread/resume"].includes(method)) {
+      throw new BrokerError("observer_read_only", "Session observers cannot run workers");
+    }
     if (!this.#peer) {
       throw new BrokerError("runtime_unavailable", `Runtime ${this.runtimeId} is not running`);
     }
-    return this.#peer.request(method, params, timeoutMs);
+    return this.#peer.request(method, params, this.spec.observer ? OBSERVER_TIMEOUT_MS : timeoutMs);
   }
 
   async startAgent(task: string, cwd: string): Promise<AgentSnapshot> {
@@ -742,6 +779,22 @@ export class AppServerRuntime extends EventEmitter {
     return snapshot;
   }
 
+  async readThread(threadId: string): Promise<ThreadRecord> {
+    await this.start();
+    const response = await this.#request("thread/read", { threadId, includeTurns: true });
+    const thread = threadFromResult(response);
+    if (thread.id !== threadId) {
+      throw new BrokerError("app_server_protocol", "App Server returned a different thread");
+    }
+    if (thread.modelProvider !== this.route.provider) {
+      throw new BrokerError(
+        "route_mismatch",
+        `Stored thread uses ${thread.modelProvider ?? "unknown"}, expected ${this.route.provider}`,
+      );
+    }
+    return thread;
+  }
+
   /**
    * Observes a thread without taking writer control from a live owner. A
    * thread this process does not own is read, not resumed. Only an unsettled
@@ -758,14 +811,9 @@ export class AppServerRuntime extends EventEmitter {
     if (owned) {
       return this.snapshot(owned);
     }
-    await this.start();
     let thread: ThreadRecord;
     try {
-      const response = await this.#request("thread/read", {
-        threadId,
-        includeTurns: true,
-      });
-      thread = threadFromResult(response);
+      thread = await this.readThread(threadId);
     } catch (error) {
       if (
         error instanceof JsonRpcRemoteError &&
@@ -781,25 +829,28 @@ export class AppServerRuntime extends EventEmitter {
       }
       throw error;
     }
-    if (thread.modelProvider !== this.route.provider) {
-      throw new BrokerError(
-        "route_mismatch",
-        `Stored thread uses ${thread.modelProvider ?? "unknown"}, expected ${this.route.provider}`,
-      );
-    }
     const agent = this.#agentFromThread(threadId, thread);
     if (!hasUnsettledTurn(thread)) {
       return this.snapshot(agent);
     }
     const key = encodeAgentId(this.runtimeId, threadId);
     if (!liveOwners.has(key)) {
+      // Observers probe in a disposable process, so a stale lock never
+      // transfers ownership to the long-lived history reader.
+      const probe = this.spec.observer
+        ? new AppServerRuntime(this.spec, this.#environment)
+        : this;
       try {
-        return this.snapshot(await this.recover(threadId));
+        return this.snapshot(await probe.recover(threadId));
       } catch (error) {
         if (!(error instanceof BrokerError) || error.code !== "agent_owned_elsewhere") {
           throw error;
         }
         liveOwners.add(key);
+      } finally {
+        if (probe !== this) {
+          await probe.stop();
+        }
       }
     }
     agent.status = "running";
@@ -912,6 +963,7 @@ export class AppServerRuntime extends EventEmitter {
 
 export class RuntimeManager {
   readonly #dataDir: string;
+  readonly #observer: boolean;
   readonly #process: ProcessSpec;
   readonly #environment: NodeJS.ProcessEnv;
   readonly #runtimes = new Map<string, AppServerRuntime>();
@@ -922,7 +974,9 @@ export class RuntimeManager {
     codexBin: string,
     environment = process.env,
     processOverride?: ProcessSpec,
+    mode: "worker" | "observer" = "worker",
   ) {
+    this.#observer = mode === "observer";
     this.#dataDir = dataDir;
     this.#process = processOverride ?? resolveCodexProcess(codexBin, environment);
     this.#environment = environment;
@@ -931,6 +985,9 @@ export class RuntimeManager {
   async forRoute(route: RouteConfig, access: Access): Promise<AppServerRuntime> {
     const runtimeId = runtimeIdFor(route, access);
     const existing = this.#runtimes.get(runtimeId);
+    if (this.#observer) {
+      throw new BrokerError("observer_read_only", "Session observers cannot create runtimes");
+    }
     if (existing) {
       return existing;
     }
@@ -1025,7 +1082,7 @@ export class RuntimeManager {
       throw new BrokerError("invalid_runtime", `Runtime metadata ${runtimeId} is invalid`);
     }
     return new AppServerRuntime(
-      { metadata, directory, process: this.#process },
+      { metadata, directory, process: this.#process, observer: this.#observer },
       this.#environment,
     );
   }

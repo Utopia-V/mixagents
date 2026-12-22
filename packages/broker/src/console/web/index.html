@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>MixAgents · Broker</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand">
+        <svg aria-hidden="true" width="34" height="34" viewBox="0 0 36 36" fill="none">
+          <path d="M2 25 10 9h7L9 25H2Zm10 0L20 9h7l-8 16h-7Z" fill="currentColor" />
+          <path d="m23 23 4-8 6 10h-9z" fill="#ed5a34" />
+        </svg>
+        MixAgents
+      </div>
+      <nav id="nav"></nav>
+      <section id="route-filter"></section>
+      <div class="foot"><span class="dot"></span><span id="connection">Broker</span></div>
+    </aside>
+    <main>
+      <div class="bar">
+        <span id="crumb"></span>
+        <span class="spacer"></span>
+        <span id="sync"></span>
+        <button id="refresh"></button>
+        <span class="divider"></span>
+        <button id="lang"></button>
+        <button id="theme"></button>
+      </div>
+      <div class="content">
+        <header>
+          <h1></h1>
+          <span class="spacer"></span>
+          <div id="actions"></div>
+        </header>
+        <div id="toolbar">
+          <div id="filters"></div>
+          <label id="searchbox"
+            ><span></span><input type="search" id="query" autocomplete="off" /><kbd>/</kbd></label
+          >
+        </div>
+        <div id="notice" role="status" hidden></div>
+        <section id="list"></section>
+        <div id="hint"></div>
+      </div>
+    </main>
+    <dialog aria-labelledby="dialog-title">
+      <form id="editor" autocomplete="off">
+        <header>
+          <h2 id="dialog-title"></h2>
+          <button type="button" id="close"></button>
+        </header>
+        <div id="fields"></div>
+        <div id="problem" role="alert" hidden></div>
+        <footer>
+          <button type="button" id="cancel"></button><button id="save" class="primary"></button>
+        </footer>
+      </form>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

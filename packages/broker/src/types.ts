@@ -96,6 +96,10 @@ export interface ThreadTurn {
 
 export interface ThreadRecord {
   id: string;
+  name?: string | null;
+  preview?: string;
+  updatedAt?: number;
+  recencyAt?: number;
   modelProvider?: string;
   cwd?: string;
   status?: unknown;
