@@ -17,7 +17,7 @@ npm --prefix packages/broker run pack:check
 
 凡是调用真实 provider 的操作（如 live smoke test）都会产生费用并把数据发给第三方，须先得到维护者同意。
 
-包内用户可见的变化要同时更新包内的中文和英文 README（`README.zh-CN.md` 与 `README.md`）；根目录的 `README.md` 与 `README.en.md` 仅在仓库定位、安装入口或顶层导航变化时同步更新。
+包内用户可见的变化在维护者侧要同步包内的中文和英文 README（`README.zh-CN.md` 与 `README.md`）；外部 PR 只需改一门语言，另一门由维护者补齐。根目录的 `README.md` 与 `README.en.md` 仅在仓库定位、安装入口或顶层导航变化时更新。
 
 ## 在 GitHub 上回复
 

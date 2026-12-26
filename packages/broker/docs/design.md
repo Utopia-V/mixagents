@@ -2,227 +2,100 @@
 
 # Broker design
 
-## Why workers are separate App Server processes
+## Why workers run as separate App Server processes
 
-Codex runs a native subagent on its parent's model provider, and it does so on
-purpose. [openai/codex#39299](https://github.com/openai/codex/pull/39299),
-shipped in Codex 0.149.0, restricts agent roles so that they customise a child
-"without expanding the authority or changing the provider configuration
-inherited from its parent session". The
-[subagents documentation](https://learn.chatgpt.com/docs/agent-configuration/subagents)
-says the same: `model_provider` in a custom agent file does not override the
-parent configuration. A role file can still change the child's model name, but
-the request goes to the parent's provider. The
-[2026-11-20 re-run](app-server-backend-probe-2026-09-03.md#re-run-on-codex-0166-2026-11-20)
-of the backend probe found this on Codex 0.166 in all 13 configurations it
-tried. [openai/codex#40858](https://github.com/openai/codex/issues/40858) asks
-for a per-child provider; it is open and has no maintainer response.
+Codex pins native subagents to the parent session's model provider ([openai/codex#39299](https://github.com/openai/codex/pull/39299), shipped in Codex 0.149.0; [subagents docs](https://learn.chatgpt.com/docs/agent-configuration/subagents)). A custom role can override the model name, but the request still goes to the parent's provider (confirmed across 13 configurations in our [2026-11-20 probe on Codex 0.166](app-server-backend-probe-2026-09-03.md#re-run-on-codex-0166-2026-11-20)). [openai/codex#40858](https://github.com/openai/codex/issues/40858) requests per-child providers and remains open.
 
-A worker on another provider therefore has to be another Codex process. For
-each route, Broker starts a Codex App Server configured with that route's
-provider and model, and leaves the model loop, tools, sandbox, thread history,
-interruption and recovery to App Server. Broker's own job is to choose the
-runtime, pass it the right credentials, and translate App Server threads into a
-small set of tools for the controller. If Codex lets a native child use its own
-provider, Broker is no longer needed.
-
-The plugin has two parts. The `$broker` Skill tells the controller how to pick a
-route and write an assignment. The local STDIO MCP server named `broker` owns
-the App Server runtimes and exposes the tools below.
+To run a worker on another provider, Broker starts a separate Codex App Server process configured for that route and delegates the model loop, tool execution, sandboxing, thread history, interruption, and recovery to App Server. Broker only routes calls, injects the route's credentials, enforces workspace/permission rules, and exposes six MCP tools. If Codex adds native per-child providers upstream, users can drop Broker altogether.
 
 ## Tools
 
-| Tool | What it does |
+| Tool | Purpose |
 | --- | --- |
-| `routes` | Lists configured routes: id, description, provider, model, tags, access limit, whether the credentials are present, and which is the default. Makes no provider request. |
-| `spawn_agent` | Starts a worker on one route with a task, an absolute `cwd` and optional `access`, and returns once App Server has created the thread and accepted the first turn. |
-| `send` | Steers the active turn, or starts a follow-up turn on the same thread when the last one has ended. |
-| `wait_agent` | Waits for one to eight agents and returns `{ timedOut, agents }`. |
-| `interrupt_agent` | Interrupts the active turn; the thread stays usable. |
-| `list_agents` | Lists the agents in Broker's local runtimes, for recovery after a restart. |
+| `routes` | Lists configured routes (id, description, provider, model, tags, access limit, credential availability, default flag, and `effectiveAccess` for `inherit` routes). Offline. |
+| `spawn_agent` | Creates a worker thread on one route with `task`, absolute `cwd`, and optional `access`, then starts its first turn. |
+| `send` | Steers an active turn, or starts a follow-up turn on the same thread once the previous turn finishes. |
+| `wait_agent` | Waits for 1–8 agents and returns `{ timedOut, agents }`. |
+| `interrupt_agent` | Calls `turn/interrupt` on the active turn while keeping the thread reusable. |
+| `list_agents` | Lists workers stored in Broker's local runtimes for post-restart recovery. |
 
-Normal delegation uses `routes`, `spawn_agent` and `wait_agent`. Tool arguments
-accept a configured route id, never endpoints, headers, credentials or provider
-definitions, so a model cannot point a worker at a provider the user did not
-configure. When a route is unavailable, or Broker cannot keep its provider,
-model, workspace or access, the call fails; Broker does not try another route.
-
-The assignment and whatever the controller puts in it are what the provider
-receives at dispatch. The controller's conversation is not copied.
+Tool arguments accept a configured route id (never endpoints, headers, credentials, or provider definitions), so a model cannot redirect traffic to an unconfigured host. If a route cannot satisfy its configured provider, model, workspace, or access boundary, the call fails instead of falling back to another route. Edits to `broker.json` or `credentials.json` reload automatically on `routes` and `spawn_agent` without interrupting running workers.
 
 ### Snapshots and statuses
 
-Every tool that returns an agent returns this snapshot:
+Every agent-returning tool produces:
 
 | Field | Present |
 | --- | --- |
-| `agentId` | always; identifies the runtime and the App Server thread |
+| `agentId` | always (`broker:<runtimeId>:<threadId>`) |
 | `route`, `provider`, `model` | always |
-| `status` | always |
-| `output` | when `completed`: the latest turn's final assistant text |
+| `status` | `starting`, `running`, `completed`, `failed`, `interrupted`, or `not_found` |
+| `output` | when `completed` (latest turn's final assistant text) |
 | `error` | when `failed` |
-| `idleMs` | when `starting` or `running` and this process owns the agent: milliseconds since App Server last sent Broker anything about the thread |
+| `idleMs` | when `starting` or `running` and owned by this process (ms since last App Server message for the thread) |
 
-The statuses are `starting` (the turn is being accepted), `running` (a turn is
-active, including while a tool runs or an approval waits), `completed`,
-`failed`, `interrupted`, and `not_found`. The middle three describe the latest
-turn, not the agent: `send` can start another turn after any of them.
+`completed`, `failed`, and `interrupted` describe the latest turn, not the lifetime of the thread: `send` can always start another turn. `idleMs` is a raw measurement with no built-in timeout; the controller decides whether silence is normal for the task.
 
-`idleMs` is a measurement. Broker sets no threshold and never acts on it; the
-controller judges it against what the task involves.
+`wait_agent` returns immediately if any target is already terminal; otherwise it waits until a target changes state or `timeoutMs` expires (default `30000`, rejected above `120000`). `interrupt_agent` ignores subsequent notifications from the interrupted turn and sets `providerMayContinue: true` when the turn was active, because the upstream HTTP request may continue billing.
 
-`wait_agent` returns at once when a target is already `completed`, `failed`,
-`interrupted` or `not_found`. Otherwise it returns when a target changes or the
-timeout ends. `timeoutMs` defaults to 30000 and is rejected above 120000, so a
-controller learns about the limit instead of having its wait silently cut short.
+## Cross-chat sharing and writer locks
 
-`interrupt_agent` maps to App Server's `turn/interrupt`. Broker then ignores
-later output from that turn. The provider request may continue, and be billed,
-after the local turn has stopped; the result's `providerMayContinue` is true
-when the turn was running.
+Each Codex chat runs its own Broker process, and multiple Brokers can share one data directory. App Server allows only one writer per thread: the owning process holds the thread's writer lock until exit, and `thread/resume` from another process fails with an active-writer error.
 
-## Workers owned by another chat
+To avoid stealing ownership, `list_agents` and `wait_agent` read threads owned by other chats via `thread/read` without resuming them (`wait_agent` polls every 500 ms and omits `idleMs`). Because App Server reports both a live foreign turn and a dead owner's unfinished turn identically (`notLoaded`, latest turn `interrupted`, no `completedAt`), Broker probes the lock once with `thread/resume` in that case only: an active-writer error confirms a live owner (`running`), while success confirms the old owner died and transfers ownership to this process. `send` and `interrupt_agent` fail with `agent_owned_elsewhere` while a live owner holds the lock and resume the thread once that owner exits.
 
-Each Codex chat starts its own Broker, and several Brokers can share one data
-directory and so one set of thread histories. Only one App Server process can
-write a thread at a time: the process that started or resumed it holds the
-thread's writer lock until it exits, and `thread/resume` elsewhere is refused
-meanwhile.
+## Approvals and inherited permissions
 
-`list_agents` and `wait_agent` therefore read another chat's thread with
-`thread/read` and do not resume it. `wait_agent` polls such a thread, because
-the owner's notifications reach only the owner, and its snapshot carries no
-`idleMs`.
+### Inherited routes (`maxAccess: "inherit"`)
 
-App Server reports a turn running in another process the same way as one whose
-process died mid-turn: thread `notLoaded`, latest turn `interrupted`, no
-`completedAt`. In that case only, Broker asks the writer lock by trying
-`thread/resume`. A refusal means a live owner, reported as `running`; success
-means the owner is gone, the turn really was interrupted, and this process now
-owns the thread. One `wait_agent` call probes a target at most once.
+Inherited routes read Codex's experimental [sandbox request metadata](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-mcp/README.md#sandbox-request-metadata) from MCP `tools/call` `_meta`, separate from model arguments. Broker accepts only exact built-in local profiles (`disabled` or standard `managed` restricted profiles, including extra `writable_roots` / `--add-dir` entries); custom deny rules or unknown fields make the route report `inheritance_unavailable`.
 
-`send` and `interrupt_agent` need the writer lock. While another live process
-holds it they fail with `agent_owned_elsewhere` and leave the thread alone.
-After that process exits, they resume the thread in this one.
+Broker passes the matching native sandbox and writable roots to App Server on both `thread/start` and `thread/resume`, and verifies the returned sandbox and approval policy before calling `turn/start`. Because MCP `_meta` does not include the parent's approval policy:
 
-## Approvals and user input
+- `read-only` and `workspace-write` run with `approvalPolicy: "never"` and reject any approval request so workers cannot escalate out of their sandbox.
+- `danger-full-access` runs with `approvalPolicy: "untrusted"` (while keeping `config.toml` at `approval_policy = "on-request"` for `--strict-config` compatibility), relaying untrusted command and file-change approvals through `wait_agent` (and declining them if the host has no elicitation).
 
-### Inherited routes
-
-`maxAccess: "inherit"` opts a route into Codex's experimental
-[sandbox metadata](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-mcp/README.md#sandbox-request-metadata).
-The host supplies `_meta` separately from model arguments. Broker recognizes
-only matching built-in local profiles. A custom restriction or an unknown
-profile makes the route unavailable. Never infer access from the process
-user, a root path, or the task.
-
-App Server provides the worker's execution sandbox. Wrapping the provider
-client itself in a network-restricted shell sandbox would also cut off its
-model connection and writes to its private Codex home. Broker requests
-the matching native mode and writable roots on start and resume, then checks
-the result before sending a turn. The MCP contract carries no approval policy:
-sandboxed inherited modes (`read-only` and `workspace-write`) use `never` and
-refuse sandbox exceptions, while `danger-full-access` uses `untrusted` so
-untrusted commands and file changes still require host approval rather than
-silently bypassing a parent session's approval policy.
-
-The runtime identity includes the selected access and a digest of the calling
-thread, launcher and complete sandbox state. All operations, even listing
-and waiting, check the binding before a runtime can start or recover a thread.
+The runtime identity hashes the route, chosen access, and a digest of the calling `threadId`, launcher, and full sandbox state. Every operation (including `list_agents` and `wait_agent`) checks that binding before starting or resuming a runtime.
 
 ### Fixed routes
 
-Workers run with `approval_policy = "on-request"` inside the sandbox of their
-access level, `read-only` by default or `workspace-write` when the call asks
-for it and the route allows it. When a worker wants something its sandbox does
-not allow, App Server sends Broker an approval request. An approved command
-runs outside the sandbox. App Server's `item/commandExecution/requestApproval`
-carries nothing that marks it as such an escalation, so Broker's prompt states
-it for every command approval.
+Fixed routes run with `approval_policy = "on-request"` in either `read-only` (default) or `workspace-write`. When App Server sends an approval or user-input request, Broker queues it and relays it via MCP elicitation during `wait_agent`:
 
-Broker queues these requests and presents them while a `wait_agent` call is in
-progress, through MCP elicitation, if the host supports it:
+- Command and file-change approvals show the command/directory/reason and warn that approving executes once outside the sandbox.
+- Requests for extra permissions, network access, read-only file edits, new writable roots (`grantRoot`), and secret user-input questions are rejected without prompting.
+- If the host does not support elicitation, or `interrupt_agent` runs while a request is pending, Broker declines the request. `send` rejects new input while an interaction is pending.
 
-- command and file-change approvals are shown with the command, directory and
-  reason, and the consequence of approving;
-- requests for extra permissions or network access, file changes on a
-  read-only worker, and file changes that ask for a new writable root are
-  declined without asking;
-- questions for the user are shown as a form, except questions marked secret,
-  which are never relayed, so a credential cannot be collected this way.
+## Workspace access
 
-Without an elicitation-capable host, or when `interrupt_agent` finds a request
-pending, Broker declines it and App Server reports the outcome to the worker.
-`send` does not accept unrelated input while a request is pending.
+`cwd` is resolved to its canonical realpath.
 
-## Workspace authorisation
+- **Inherited routes**: `read-only` and `danger-full-access` accept any readable directory; `workspace-write` restricts `cwd` to the calling profile's writable roots.
+- **Fixed routes**: `read-only` accepts any readable directory (since Codex's `read-only` sandbox does not isolate reads to `cwd`). `workspace-write` requires `cwd` to fall inside an MCP client root, a configured `workspaceRoots` entry, or a directory approved via elicitation for the current connection.
 
-`cwd` is resolved to its canonical path. Inherited routes use the calling
-profile's roots directly without elicitation. On fixed routes, read-only
-dispatches accept any readable directory, since Codex's `read-only` sandbox
-does not isolate reads to `cwd`; `workspace-write` dispatches accept `cwd`
-inside a root the
-MCP client advertises or a `workspaceRoots` entry in the configuration.
-Otherwise, if the host supports elicitation, Broker asks the user to approve
-that directory. The approval covers the directory and its descendants for the
-current MCP connection, is kept only in memory, and is checked before any App
-Server runtime or provider request starts. A decline, a cancellation, or a host
-without elicitation starts no worker.
+Workers edit the workspace directly; Broker never creates worktrees or merges changes.
 
-Workers use the workspace as it is, tracked and untracked files included, and
-write to it directly. Broker does not create worktrees, merge, or clean up. The
-controller runs overlapping writers one at a time and prepares a Codex worktree
-first when it wants isolation.
+## Runtime isolation, credentials, and recovery
 
-## Runtime isolation and credentials
+Broker starts one App Server process per runtime identity, each with its own `CODEX_HOME`, `wire_api = "responses"`, and `multi_agent` / `multi_agent_v2` / `plugins` disabled so workers cannot recurse into Broker or subagents. Project instructions and skills in the workspace still apply.
 
-Broker runs one App Server process per route and access level, each with its
-own clean Codex home. The runtime configuration sets the route's provider,
-model, reasoning effort and context window, `wire_api = "responses"`, and turns
-off plugins and multi-agent delegation, so a worker cannot start Broker or
-subagents of its own. Project instructions and project skills in the workspace
-still apply.
+The plugin launcher forwards `MIXAGENTS_BROKER_CREDENTIALS_JSON` and `MIXAGENTS_BROKER_CREDENTIALS_FILE`. Broker loads credentials in memory (direct env > `MIXAGENTS_BROKER_CREDENTIALS_JSON` > optional `0600` `credentials.json` beside `broker.json`), passes each runtime only the keys its route references plus an allowlisted OS/toolchain environment, and strips those keys and proxy variables from worker shell commands via `shell_environment_policy`.
 
-The plugin launcher forwards `MIXAGENTS_BROKER_CREDENTIALS_JSON` (a JSON object
-mapping environment-variable names to secrets) and
-`MIXAGENTS_BROKER_CREDENTIALS_FILE`. Broker expands credentials in memory from
-direct environment variables, `MIXAGENTS_BROKER_CREDENTIALS_JSON`, and an
-optional owner-only `credentials.json` beside `broker.json` (in that priority
-order). Each App Server process receives only the variables its route
-references, plus an allowlisted operating-system and toolchain environment and
-any proxy variables. The runtime's shell-environment policy removes the route
-credential, other credential-like names and proxy variables from commands the
-model runs.
+App Server owns all conversation persistence; Broker stores only a small non-secret `runtime.json` beside each runtime's `config.toml`. Changing a route's provider, model, endpoint, credential names, or access produces a new runtime id for future workers while keeping existing agents recoverable under their original runtime id.
 
-## Recovery and what Broker stores
+## Upstream Codex behavior Broker depends on
 
-App Server persists each thread's history, identity and turn results, and
-resumes it after a restart. Broker derives the agent id from the runtime and
-the thread id and stores only small non-secret runtime metadata it cannot get
-back from App Server: no job database, no copy of the conversation.
-
-A change to a route's provider, model, endpoint, credentials or access creates
-a new runtime identity for new agents; editing a description or tags does not.
-An existing agent keeps the runtime identity in its id, as long as its
-credential is still available.
-
-## Upstream behaviour Broker depends on
-
-| Behaviour | Watched by |
+| Behavior | Covered by |
 | --- | --- |
-| A native subagent cannot use its own provider, which is why Broker exists | [Backend probe](app-server-backend-probe-2026-09-03.md), re-run by hand |
-| App Server honours a per-process provider, model and `wire_api = "responses"` | `npm run test:codex` |
-| `thread/start`, `turn/start`, `turn/steer`, `turn/interrupt`, `thread/list` and their notifications keep their shape | `npm run test:codex` |
-| A thread has one writer, and `thread/resume` elsewhere is refused while it is held | `npm run test:codex` (two Brokers sharing a data directory) |
-| A command that needs escalation reaches Broker as `item/commandExecution/requestApproval` | `npm run test:codex` (credential-filter check) |
-| The shell-environment policy filters the route credential from worker commands | `npm run test:codex` |
-| `thread/read` with `includeTurns` and the history hydration in `thread/resume` keep working | `npm run test:codex`; App Server marks both deprecated in favour of `thread/turns/list`, and Broker has not moved yet |
-| `codex/sandbox-state` metadata and `approvalPolicy: "untrusted"` on `thread/start`/`thread/resume` keep working | `npm run test:codex` (inherited route checks) |
+| Native subagents cannot override the parent's provider | [Backend probe](app-server-backend-probe-2026-09-03.md), re-run manually |
+| Per-process provider, model, and `wire_api = "responses"` | `npm run test:codex` |
+| `thread/start`, `turn/start`, `turn/steer`, `turn/interrupt`, `thread/list`, and notifications | `npm run test:codex` |
+| Single-writer lock refusing `thread/resume` from another process | `npm run test:codex` (two Brokers on one data dir) |
+| Sandbox escalations arriving as `item/commandExecution/requestApproval` | `npm run test:codex` |
+| `shell_environment_policy` stripping route credentials from worker commands | `npm run test:codex` |
+| `thread/read` (`includeTurns`) and `thread/resume` hydration | `npm run test:codex` (marked deprecated upstream in favor of `thread/turns/list`; see #15) |
+| `codex/sandbox-state` MCP metadata and `approvalPolicy: "untrusted"` on `thread/start` / `thread/resume` | `npm run test:codex` (inherited route checks) |
 
-`npm run test:codex` runs the built server against the real `codex` with a mock
-Responses provider. CI runs it weekly against the latest stable Codex, on
-pushes to `main`, and on pull requests that change Broker, so an upstream change
-to any row above shows up as a failing check.
+Weekly CI runs `npm run test:codex` against the latest stable Codex build so upstream breaks surface quickly.
 
 ## Sources
 
