@@ -34,6 +34,55 @@ const FORBIDDEN_ROUTE_KEYS = [
   "headers",
 ];
 const CREDENTIALS_ENVIRONMENT = "MIXAGENTS_BROKER_CREDENTIALS_JSON";
+const CREDENTIALS_FILE_ENVIRONMENT = "MIXAGENTS_BROKER_CREDENTIALS_FILE";
+const RESERVED_CREDENTIAL_NAMES = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "CODEX_HOME",
+  "CODEX_MANAGED_PACKAGE_ROOT",
+  "NODE_OPTIONS",
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+]);
+
+function validateCredentialEnvName(name: string, label: string): void {
+  if (!ENVIRONMENT_NAME.test(name)) {
+    throw new BrokerError("invalid_config", `${label} is not an environment-variable name`);
+  }
+  const upper = name.toUpperCase();
+  if (
+    RESERVED_CREDENTIAL_NAMES.has(upper) ||
+    upper.startsWith("MIXAGENTS_") ||
+    upper.startsWith("LD_") ||
+    upper.startsWith("DYLD_")
+  ) {
+    throw new BrokerError(
+      "invalid_config",
+      `${label} cannot use reserved process environment variable ${name}`,
+    );
+  }
+}
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -90,6 +139,63 @@ export function defaultDataDir(environment = process.env): string {
   return path.join(root, "mixagents-broker");
 }
 
+function hasEnvironmentValue(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+): boolean {
+  if (environment[name]) {
+    return true;
+  }
+  if (process.platform !== "win32") {
+    return false;
+  }
+  const target = name.toLowerCase();
+  return Object.entries(environment).some(
+    ([key, value]) => key.toLowerCase() === target && Boolean(value),
+  );
+}
+
+function parseCredentialMap(
+  encoded: string,
+  errorCode: string,
+  sourceLabel: string,
+): Record<string, string> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(encoded);
+  } catch {
+    throw new BrokerError(errorCode, `${sourceLabel} must contain a JSON object`);
+  }
+  if (!isRecord(parsed)) {
+    throw new BrokerError(errorCode, `${sourceLabel} must be a JSON object`);
+  }
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(parsed)) {
+    if (!ENVIRONMENT_NAME.test(name) || typeof value !== "string" || value === "") {
+      throw new BrokerError(
+        errorCode,
+        `${sourceLabel} entries must map environment-variable names to non-empty strings`,
+      );
+    }
+    result[name] = value;
+  }
+  return result;
+}
+
+export function defaultCredentialsPath(
+  configPath: string,
+  environment = process.env,
+): { path: string; explicit: boolean } {
+  const configured = environment[CREDENTIALS_FILE_ENVIRONMENT]?.trim();
+  if (configured) {
+    return { path: path.resolve(expandHome(configured)), explicit: true };
+  }
+  return {
+    path: path.join(path.dirname(path.resolve(configPath)), "credentials.json"),
+    explicit: false,
+  };
+}
+
 export function materializeCredentialEnvironment(
   environment: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
@@ -98,30 +204,74 @@ export function materializeCredentialEnvironment(
   if (!encoded) {
     return result;
   }
-  let parsed: unknown;
+  const parsed = parseCredentialMap(
+    encoded,
+    "invalid_credential_environment",
+    CREDENTIALS_ENVIRONMENT,
+  );
+  for (const [name, value] of Object.entries(parsed)) {
+    if (!hasEnvironmentValue(result, name)) {
+      result[name] = value;
+    }
+  }
+  return result;
+}
+
+export async function loadCredentialEnvironment(
+  configPath: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<NodeJS.ProcessEnv> {
+  const result = materializeCredentialEnvironment(environment);
+  const { path: filePath, explicit } = defaultCredentialsPath(configPath, environment);
+  let info;
   try {
-    parsed = JSON.parse(encoded);
+    info = await stat(filePath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      if (!explicit) {
+        return result;
+      }
+      throw new BrokerError(
+        "credentials_file_missing",
+        `Cannot read Broker credentials file at ${filePath}`,
+      );
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new BrokerError(
+      "invalid_credential_file",
+      `Cannot read Broker credentials file at ${filePath}: ${message}`,
+    );
+  }
+  if (!info.isFile()) {
+    throw new BrokerError(
+      "invalid_credential_file",
+      `Broker credentials path ${filePath} must be a regular file`,
+    );
+  }
+  if (process.platform !== "win32" && (info.mode & 0o077) !== 0) {
+    throw new BrokerError(
+      "insecure_credential_file",
+      `Broker credentials file ${filePath} must be owner-only; run chmod 600 ${filePath}`,
+    );
+  }
+  let contents: string;
+  try {
+    contents = await readFile(filePath, "utf8");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new BrokerError(
-      "invalid_credential_environment",
-      `${CREDENTIALS_ENVIRONMENT} must be a JSON object: ${message}`,
+      "invalid_credential_file",
+      `Cannot read Broker credentials file at ${filePath}: ${message}`,
     );
   }
-  if (!isRecord(parsed)) {
-    throw new BrokerError(
-      "invalid_credential_environment",
-      `${CREDENTIALS_ENVIRONMENT} must be a JSON object`,
-    );
-  }
+  const parsed = parseCredentialMap(
+    contents,
+    "invalid_credential_file",
+    `Broker credentials file ${filePath}`,
+  );
   for (const [name, value] of Object.entries(parsed)) {
-    if (!ENVIRONMENT_NAME.test(name) || typeof value !== "string" || value === "") {
-      throw new BrokerError(
-        "invalid_credential_environment",
-        `${CREDENTIALS_ENVIRONMENT} entries must map environment-variable names to non-empty strings`,
-      );
-    }
-    if (!result[name]) {
+    if (!hasEnvironmentValue(result, name)) {
       result[name] = value;
     }
   }
@@ -147,12 +297,7 @@ function parseEnvironmentHeaders(
       environmentName,
       `routes.${routeId}.envHttpHeaders.${header}`,
     );
-    if (!ENVIRONMENT_NAME.test(name)) {
-      throw new BrokerError(
-        "invalid_config",
-        `routes.${routeId}.envHttpHeaders.${header} is not an environment-variable name`,
-      );
-    }
+    validateCredentialEnvName(name, `routes.${routeId}.envHttpHeaders.${header}`);
     result[header] = name;
   }
   return result;
@@ -208,11 +353,8 @@ function parseRoute(id: string, value: unknown): RouteConfig {
   }
 
   const envKey = optionalString(value.envKey, `routes.${id}.envKey`);
-  if (envKey && !ENVIRONMENT_NAME.test(envKey)) {
-    throw new BrokerError(
-      "invalid_config",
-      `routes.${id}.envKey is not an environment-variable name`,
-    );
+  if (envKey) {
+    validateCredentialEnvName(envKey, `routes.${id}.envKey`);
   }
 
   const tagsValue = value.tags ?? [];
@@ -316,17 +458,18 @@ export function parseConfig(
 }
 
 export async function loadConfig(
-  configPath = defaultConfigPath(),
+  configPath?: string,
   environment = process.env,
 ): Promise<BrokerConfig> {
+  const resolvedPath = configPath ?? defaultConfigPath(environment);
   let contents: string;
   try {
-    contents = await readFile(configPath, "utf8");
+    contents = await readFile(resolvedPath, "utf8");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new BrokerError(
       "config_missing",
-      `Cannot read Broker configuration at ${configPath}: ${message}`,
+      `Cannot read Broker configuration at ${resolvedPath}: ${message}`,
     );
   }
   let parsed: unknown;
@@ -334,9 +477,9 @@ export async function loadConfig(
     parsed = JSON.parse(contents);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new BrokerError("invalid_config", `Invalid JSON in ${configPath}: ${message}`);
+    throw new BrokerError("invalid_config", `Invalid JSON in ${resolvedPath}: ${message}`);
   }
-  return parseConfig(parsed, configPath, environment);
+  return parseConfig(parsed, resolvedPath, environment);
 }
 
 export function routeView(

@@ -377,12 +377,13 @@ test("a client without elicitation must use a preauthorized workspace root", asy
 });
 
 test("workspace approval stays bound to the canonical directory", async () => {
+  const linkType = process.platform === "win32" ? "junction" : "dir";
   let link;
   let alternate;
   const app = await launchServer({
     onElicitation: async () => {
       await unlink(link);
-      await symlink(alternate, link, "dir");
+      await symlink(alternate, link, linkType);
       return approve();
     },
   });
@@ -392,7 +393,7 @@ test("workspace approval stays bound to the canonical directory", async () => {
     link = path.join(app.root, "workspace-link");
     await mkdir(approved);
     await mkdir(alternate);
-    await symlink(approved, link, "dir");
+    await symlink(approved, link, linkType);
     const canonical = await realpath(approved);
 
     const spawned = await spawnAgent(app.client, link, "report cwd");
@@ -403,6 +404,85 @@ test("workspace approval stays bound to the canonical directory", async () => {
     });
     assert.equal(waited.structuredContent.agents[0].output, `cwd:${canonical}`);
     assert.equal(await realpath(link), await realpath(alternate));
+  } finally {
+    await app.close();
+  }
+});
+
+test("read-only spawn_agent needs no workspaceRoots or elicitation", async () => {
+  const app = await launchServer();
+  try {
+    const spawned = await app.client.request("tools/call", {
+      name: "spawn_agent",
+      arguments: {
+        route: "mcp",
+        task: "report cwd",
+        cwd: app.workspace,
+      },
+    });
+    assert.equal(spawned.isError, undefined);
+    assert.equal(app.client.elicitationRequests.length, 0);
+    const waited = await app.client.request("tools/call", {
+      name: "wait_agent",
+      arguments: { agentIds: [spawned.structuredContent.agentId], timeoutMs: 2_000 },
+    });
+    assert.equal(waited.structuredContent.agents[0].status, "completed");
+    assert.equal(
+      waited.structuredContent.agents[0].output,
+      `cwd:${await realpath(app.workspace)}`,
+    );
+  } finally {
+    await app.close();
+  }
+});
+
+test("MCP server reloads updated broker.json and credentials.json without restart", async () => {
+  const app = await launchServer();
+  try {
+    const initial = await app.client.request("tools/call", {
+      name: "routes",
+      arguments: {},
+    });
+    assert.equal(initial.structuredContent.routes.length, 1);
+
+    const credentialsPath = path.join(app.root, "credentials.json");
+    await writeFile(
+      credentialsPath,
+      JSON.stringify({ SECOND_ROUTE_KEY: "second-secret" }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    if (process.platform !== "win32") {
+      await chmod(credentialsPath, 0o600);
+    }
+
+    const currentConfig = JSON.parse(await readFile(app.configPath, "utf8"));
+    currentConfig.routes.second = {
+      description: "Added live",
+      provider: "second_provider",
+      model: "second-model",
+      baseUrl: "http://127.0.0.1:19092",
+      envKey: "SECOND_ROUTE_KEY",
+    };
+    await writeFile(app.configPath, `${JSON.stringify(currentConfig)}\n`, "utf8");
+
+    const updated = await app.client.request("tools/call", {
+      name: "routes",
+      arguments: {},
+    });
+    const second = updated.structuredContent.routes.find((route) => route.id === "second");
+    assert.ok(second);
+    assert.equal(second.available, true);
+
+    const spawned = await app.client.request("tools/call", {
+      name: "spawn_agent",
+      arguments: {
+        route: "second",
+        task: "run after hot reload",
+        cwd: app.workspace,
+      },
+    });
+    assert.equal(spawned.isError, undefined);
+    assert.equal(spawned.structuredContent.model, "second-model");
   } finally {
     await app.close();
   }

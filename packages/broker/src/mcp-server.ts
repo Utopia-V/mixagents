@@ -85,7 +85,7 @@ const TOOLS: ToolDefinition[] = [
         cwd: {
           type: "string",
           description:
-            "Absolute working directory. Broker uses a preauthorized root or asks the host to approve it for this connection.",
+            "Absolute working directory. Read-only tasks accept any readable directory; workspace-write tasks use a preauthorized root or ask the host to approve it for this connection.",
         },
         access: {
           type: "string",
@@ -367,8 +367,10 @@ export class BrokerMcpServer {
       const broker = await this.#getBroker();
       switch (params.name) {
         case "routes":
+          await broker.reload();
           return toolSuccess({ routes: broker.routes() });
         case "spawn_agent":
+          await broker.reload();
           return toolSuccess(await this.#spawnAgent(broker, args, controller.signal));
         case "send":
           return toolSuccess(await broker.send(args.agentId, args.message));
@@ -421,7 +423,8 @@ export class BrokerMcpServer {
     args: UnknownRecord,
     signal: AbortSignal,
   ): Promise<AgentSnapshot> {
-    const advertisedRoots = await this.#clientRoots();
+    const advertisedRoots =
+      args.access === "workspace-write" ? await this.#clientRoots() : [];
     const clientRoots = [...advertisedRoots, ...this.#approvedWorkspaceRoots];
     try {
       return await broker.spawnAgent({

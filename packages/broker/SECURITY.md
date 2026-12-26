@@ -17,31 +17,44 @@ cannot be used, the call fails.
 
 ## Credentials
 
-Routes refer to credentials by environment-variable name. The process that
-starts Codex provides one variable, `MIXAGENTS_BROKER_CREDENTIALS_JSON`, that
-maps those names to secrets. Broker expands it in memory and gives each App
-Server process only the variables its route references. Tool arguments,
-assignments and Broker's stored metadata never carry credentials, and a
-worker's shell commands run without the route credential, other
-credential-like variables or proxy variables.
+Routes refer to credentials by environment-variable name. Broker loads them in
+memory from two optional sources, with environment variables taking precedence:
 
-The map is in the Codex host process before the plugin starts, so exclude
-`MIXAGENTS_BROKER_CREDENTIALS_JSON` from the controller's own
-`shell_environment_policy` as well. Inject it with a launcher or secret manager
-rather than a command that stays in shell history.
+1. Direct environment variables or `MIXAGENTS_BROKER_CREDENTIALS_JSON` (a JSON
+   object mapping variable names to secrets) passed to the process that starts
+   Codex.
+2. An optional `credentials.json` file in the same format beside `broker.json`
+   (or at `MIXAGENTS_BROKER_CREDENTIALS_FILE`). On POSIX systems, Broker
+   refuses to read a credentials file accessible to group or others (`chmod 600`
+   is required).
+
+Broker gives each App Server process only the variables its route references.
+Tool arguments, assignments and Broker's stored metadata never carry
+credentials, and a worker's shell commands run without the route credential,
+other credential-like variables or proxy variables.
+
+There is a real isolation difference between the two sources. Environment
+variables stay out of the filesystem and are filtered out of worker shell
+commands (still exclude `MIXAGENTS_BROKER_CREDENTIALS_JSON` from the
+controller's own `shell_environment_policy` and inject it via a launcher or
+secret manager rather than shell history). A `credentials.json` file sits on
+disk in the same threat surface as `~/.codex/auth.json`: Codex's `read-only`
+sandbox does not guarantee files outside `cwd` are unreadable, so a worker on
+one provider could read another route's key from disk if you configure multiple
+routes. Prefer environment injection when cross-route key isolation matters.
 
 ## Workspace authorisation
 
-Broker starts a worker only in a directory the user has allowed: a root the
-MCP client advertises, a `workspaceRoots` entry in `broker.json`, or a
-directory the user approves when Broker asks. That approval covers the
-directory's canonical path and its descendants for the current MCP connection,
-and is kept only in memory. Declining starts no worker.
+For `workspace-write` dispatches, Broker starts a worker only in a directory
+the user has allowed: a root the MCP client advertises, a `workspaceRoots`
+entry in `broker.json`, or a directory the user approves when Broker asks.
+That approval covers the directory's canonical path and its descendants for the
+current MCP connection, and is kept only in memory. Declining starts no worker.
 
-This decides where a worker runs, not what it can read. Codex's read-only
-sandbox may still allow reads outside `cwd`; use a container, a separate user
-account or a dedicated workspace when other local files must stay out of the
-provider's reach.
+Read-only dispatches accept any readable absolute directory without a directory
+prompt, because Codex's `read-only` sandbox does not prevent reads outside
+`cwd` anyway. Use a container, a separate user account or a dedicated workspace
+when other local files must stay out of the provider's reach.
 
 ## Sandbox and approvals
 

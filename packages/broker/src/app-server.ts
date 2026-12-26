@@ -810,6 +810,31 @@ export class AppServerRuntime extends EventEmitter {
     return this.#agents.has(threadId);
   }
 
+  hasActiveTurn(): boolean {
+    for (const agent of this.#agents.values()) {
+      if (agent.status === "starting" || agent.status === "running") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  credentialsDifferFrom(environment: NodeJS.ProcessEnv): boolean {
+    const names = [
+      ...(this.route.envKey ? [this.route.envKey] : []),
+      ...Object.values(this.route.envHttpHeaders),
+    ];
+    for (const name of names) {
+      if (
+        environmentValue(this.#environment, name) !==
+        environmentValue(environment, name)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   takeInteraction(threadId: string): PendingInteraction | undefined {
     return this.#agents.get(threadId)?.interactions.shift();
   }
@@ -911,9 +936,11 @@ export class AppServerRuntime extends EventEmitter {
 }
 
 export class RuntimeManager {
-  readonly #dataDir: string;
-  readonly #process: ProcessSpec;
-  readonly #environment: NodeJS.ProcessEnv;
+  #dataDir: string;
+  #codexBin: string;
+  #process: ProcessSpec;
+  readonly #processOverride: ProcessSpec | undefined;
+  #environment: NodeJS.ProcessEnv;
   readonly #runtimes = new Map<string, AppServerRuntime>();
   readonly #loading = new Map<string, Promise<AppServerRuntime>>();
 
@@ -924,8 +951,36 @@ export class RuntimeManager {
     processOverride?: ProcessSpec,
   ) {
     this.#dataDir = dataDir;
+    this.#codexBin = codexBin;
+    this.#processOverride = processOverride;
     this.#process = processOverride ?? resolveCodexProcess(codexBin, environment);
     this.#environment = environment;
+  }
+
+  async updateConfiguration(
+    dataDir: string,
+    codexBin: string,
+    environment: NodeJS.ProcessEnv,
+  ): Promise<void> {
+    const locationChanged = dataDir !== this.#dataDir || codexBin !== this.#codexBin;
+    this.#dataDir = dataDir;
+    this.#codexBin = codexBin;
+    this.#environment = environment;
+    if (!this.#processOverride) {
+      this.#process = resolveCodexProcess(codexBin, environment);
+    }
+
+    const evictions: Promise<void>[] = [];
+    for (const [runtimeId, runtime] of this.#runtimes) {
+      if (
+        !runtime.hasActiveTurn() &&
+        (locationChanged || runtime.credentialsDifferFrom(environment))
+      ) {
+        this.#runtimes.delete(runtimeId);
+        evictions.push(runtime.stop());
+      }
+    }
+    await Promise.all(evictions);
   }
 
   async forRoute(route: RouteConfig, access: Access): Promise<AppServerRuntime> {

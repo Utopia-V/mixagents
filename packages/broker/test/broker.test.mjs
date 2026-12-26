@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -12,6 +12,7 @@ import {
   runtimeIdFor,
 } from "../plugin/mixagents-broker/dist/app-server.js";
 import {
+  loadCredentialEnvironment,
   materializeCredentialEnvironment,
   parseConfig,
 } from "../plugin/mixagents-broker/dist/config.js";
@@ -321,17 +322,77 @@ test("workspace realpath cannot escape an allowed root through a symlink", async
     const outside = path.join(app.root, "outside");
     const linked = path.join(app.workspace, "linked-outside");
     await mkdir(outside);
-    await symlink(outside, linked, "dir");
+    await symlink(outside, linked, process.platform === "win32" ? "junction" : "dir");
     await assert.rejects(
       app.broker.spawnAgent({
         route: "test-route",
         task: "should not run",
         cwd: linked,
+        access: "workspace-write",
       }),
       (error) => error?.code === "workspace_denied",
     );
   } finally {
     await app.close();
+  }
+});
+
+test("read-only workers run in any readable directory without workspaceRoots", async () => {
+  const app = await harness();
+  try {
+    const outside = path.join(app.root, "outside-ro");
+    await mkdir(outside);
+    const spawned = await app.broker.spawnAgent({
+      route: "test-route",
+      task: "report cwd",
+      cwd: outside,
+    });
+    const waited = await app.broker.waitAgents([spawned.agentId], 2_000);
+    assert.equal(waited.agents[0].status, "completed");
+    assert.equal(waited.agents[0].output, `cwd:${await realpath(outside)}`);
+  } finally {
+    await app.close();
+  }
+});
+
+test("route configuration rejects reserved process environment variable names", () => {
+  for (const name of ["PATH", "CODEX_HOME", "LD_PRELOAD", "MIXAGENTS_BROKER_CONFIG"]) {
+    assert.throws(
+      () =>
+        parseConfig(
+          {
+            routes: {
+              unsafe: {
+                description: "unsafe",
+                provider: "unsafe",
+                model: "unsafe-model",
+                baseUrl: "https://example.com",
+                envKey: name,
+              },
+            },
+          },
+          "/tmp/broker.json",
+        ),
+      (error) => error?.code === "invalid_config",
+    );
+    assert.throws(
+      () =>
+        parseConfig(
+          {
+            routes: {
+              unsafe: {
+                description: "unsafe",
+                provider: "unsafe",
+                model: "unsafe-model",
+                baseUrl: "https://example.com",
+                envHttpHeaders: { Authorization: name },
+              },
+            },
+          },
+          "/tmp/broker.json",
+        ),
+      (error) => error?.code === "invalid_config",
+    );
   }
 });
 
@@ -373,6 +434,243 @@ test("the generic plugin credential map is expanded in memory with direct values
       }),
     (error) => error?.code === "invalid_credential_environment",
   );
+});
+
+test("optional credentials.json beside broker.json loads with environment variables winning", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "mixagents-cred-file-"));
+  const configPath = path.join(root, "broker.json");
+  const credentialsPath = path.join(root, "credentials.json");
+  try {
+    // Missing default credentials file is ignored.
+    const withoutFile = await loadCredentialEnvironment(configPath, { DIRECT_KEY: "direct" });
+    assert.equal(withoutFile.DIRECT_KEY, "direct");
+
+    await writeFile(
+      credentialsPath,
+      JSON.stringify({
+        DIRECT_KEY: "from-file",
+        MAP_KEY: "from-file",
+        TEST_PROVIDER_KEY: "file-secret",
+        UNRELATED_SECRET: "other-route-secret",
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    if (process.platform !== "win32") {
+      await chmod(credentialsPath, 0o600);
+    }
+
+    const merged = await loadCredentialEnvironment(configPath, {
+      DIRECT_KEY: "from-direct",
+      MIXAGENTS_BROKER_CREDENTIALS_JSON: JSON.stringify({
+        MAP_KEY: "from-env-map",
+      }),
+    });
+    assert.equal(merged.DIRECT_KEY, "from-direct");
+    assert.equal(merged.MAP_KEY, "from-env-map");
+    assert.equal(merged.TEST_PROVIDER_KEY, "file-secret");
+
+    // Broker.create loads credentials.json and isolates each runtime to its own route's keys.
+    const workspace = path.join(root, "workspace");
+    const dataDir = path.join(root, "state");
+    await mkdir(workspace);
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        workspaceRoots: [workspace],
+        dataDir,
+        routes: {
+          primary: {
+            description: "Primary",
+            provider: "fake_provider",
+            model: "fake-model",
+            baseUrl: "http://127.0.0.1:19091",
+            envKey: "TEST_PROVIDER_KEY",
+          },
+        },
+      }),
+      "utf8",
+    );
+    const broker = await Broker.create({
+      configPath,
+      environment: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+      processOverride: { command: process.execPath, prefixArgs: [fixturePath] },
+    });
+    try {
+      const [route] = broker.routes();
+      assert.equal(route.available, true);
+      const spawned = await broker.spawnAgent({
+        route: "primary",
+        task: "environment audit",
+        cwd: workspace,
+      });
+      const waited = await broker.waitAgents([spawned.agentId], 5000);
+      assert.equal(waited.agents[0].status, "completed");
+      assert.deepEqual(JSON.parse(waited.agents[0].output), {
+        selectedCredential: true,
+        unrelatedCredential: false,
+      });
+    } finally {
+      await broker.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("credentials file enforces owner-only permissions on POSIX, explicit paths, and secret-free errors", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "mixagents-cred-checks-"));
+  const configPath = path.join(root, "broker.json");
+  const customPath = path.join(root, "custom-creds.json");
+  try {
+    // Explicit path must exist.
+    await assert.rejects(
+      loadCredentialEnvironment(configPath, {
+        MIXAGENTS_BROKER_CREDENTIALS_FILE: path.join(root, "missing.json"),
+      }),
+      (error) => error?.code === "credentials_file_missing",
+    );
+
+    // Explicit path works when valid.
+    await writeFile(customPath, JSON.stringify({ CUSTOM_KEY: "custom-secret" }), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    if (process.platform !== "win32") {
+      await chmod(customPath, 0o600);
+    }
+    const loaded = await loadCredentialEnvironment(configPath, {
+      MIXAGENTS_BROKER_CREDENTIALS_FILE: customPath,
+    });
+    assert.equal(loaded.CUSTOM_KEY, "custom-secret");
+
+    // Malformed JSON never echoes secret contents.
+    await writeFile(customPath, "{ super-sensitive-secret-token", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await assert.rejects(
+      loadCredentialEnvironment(configPath, {
+        MIXAGENTS_BROKER_CREDENTIALS_FILE: customPath,
+      }),
+      (error) =>
+        error?.code === "invalid_credential_file" &&
+        !String(error?.message).includes("super-sensitive-secret-token"),
+    );
+
+    // On POSIX, group/other readable credentials files are rejected.
+    if (process.platform !== "win32") {
+      await writeFile(customPath, JSON.stringify({ CUSTOM_KEY: "custom-secret" }), "utf8");
+      await chmod(customPath, 0o644);
+      await assert.rejects(
+        loadCredentialEnvironment(configPath, {
+          MIXAGENTS_BROKER_CREDENTIALS_FILE: customPath,
+        }),
+        (error) => error?.code === "insecure_credential_file",
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("reload picks up broker.json and credentials.json edits without restarting", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "mixagents-reload-"));
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "state");
+  const configPath = path.join(root, "broker.json");
+  const credentialsPath = path.join(root, "credentials.json");
+  await mkdir(workspace);
+  const baseConfig = {
+    workspaceRoots: [workspace],
+    dataDir,
+    routes: {
+      alpha: {
+        description: "Alpha",
+        provider: "fake_provider",
+        model: "alpha-model",
+        baseUrl: "http://127.0.0.1:19091",
+        envKey: "TEST_PROVIDER_KEY",
+      },
+    },
+  };
+  await writeFile(configPath, JSON.stringify(baseConfig), "utf8");
+
+  const broker = await Broker.create({
+    configPath,
+    environment: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+    processOverride: { command: process.execPath, prefixArgs: [fixturePath] },
+  });
+  try {
+    assert.equal(broker.routes()[0].available, false);
+    assert.equal(await broker.reload(), false);
+
+    // Adding credentials.json makes the route available on reload.
+    await writeFile(
+      credentialsPath,
+      JSON.stringify({ TEST_PROVIDER_KEY: "secret-v1" }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    if (process.platform !== "win32") {
+      await chmod(credentialsPath, 0o600);
+    }
+    assert.equal(await broker.reload(), true);
+    assert.equal(broker.routes()[0].available, true);
+
+    // Run a worker and finish it, then add a second route and update credentials.
+    const first = await broker.spawnAgent({
+      route: "alpha",
+      task: "environment audit",
+      cwd: workspace,
+    });
+    const firstResult = await broker.waitAgents([first.agentId], 2_000);
+    assert.equal(firstResult.agents[0].status, "completed");
+
+    await writeFile(
+      credentialsPath,
+      JSON.stringify({
+        TEST_PROVIDER_KEY: "secret-v2-updated",
+        BETA_KEY: "beta-secret",
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        ...baseConfig,
+        routes: {
+          ...baseConfig.routes,
+          beta: {
+            description: "Beta",
+            provider: "beta_provider",
+            model: "beta-model",
+            baseUrl: "http://127.0.0.1:19092",
+            envKey: "BETA_KEY",
+          },
+        },
+      }),
+      "utf8",
+    );
+    assert.equal(await broker.reload(), true);
+    assert.deepEqual(
+      broker.routes().map((route) => [route.id, route.available]),
+      [
+        ["alpha", true],
+        ["beta", true],
+      ],
+    );
+
+    const second = await broker.spawnAgent({
+      route: "beta",
+      task: "hello after reload",
+      cwd: workspace,
+    });
+    const secondResult = await broker.waitAgents([second.agentId], 2_000);
+    assert.equal(secondResult.agents[0].status, "completed");
+    assert.equal(secondResult.agents[0].model, "beta-model");
+  } finally {
+    await broker.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
 });
 
 test("runtime config rendering is deterministic", () => {

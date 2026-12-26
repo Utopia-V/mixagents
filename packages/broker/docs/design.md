@@ -132,7 +132,9 @@ pending, Broker declines it and App Server reports the outcome to the worker.
 
 ## Workspace authorisation
 
-`cwd` is resolved to its canonical path. Broker accepts it inside a root the
+`cwd` is resolved to its canonical path. Read-only dispatches accept any
+readable directory, since Codex's `read-only` sandbox does not isolate reads to
+`cwd`. For `workspace-write` dispatches, Broker accepts `cwd` inside a root the
 MCP client advertises or a `workspaceRoots` entry in the configuration.
 Otherwise, if the host supports elicitation, Broker asks the user to approve
 that directory. The approval covers the directory and its descendants for the
@@ -154,12 +156,16 @@ off plugins and multi-agent delegation, so a worker cannot start Broker or
 subagents of its own. Project instructions and project skills in the workspace
 still apply.
 
-The plugin launcher forwards one variable, `MIXAGENTS_BROKER_CREDENTIALS_JSON`,
-which maps environment-variable names to secrets. Broker expands it in memory
-and gives each App Server process only the variables its route references,
-plus an allowlisted operating-system and toolchain environment and any proxy
-variables. The runtime's shell-environment policy removes the route credential,
-other credential-like names and proxy variables from commands the model runs.
+The plugin launcher forwards `MIXAGENTS_BROKER_CREDENTIALS_JSON` (a JSON object
+mapping environment-variable names to secrets) and
+`MIXAGENTS_BROKER_CREDENTIALS_FILE`. Broker expands credentials in memory from
+direct environment variables, `MIXAGENTS_BROKER_CREDENTIALS_JSON`, and an
+optional owner-only `credentials.json` beside `broker.json` (in that priority
+order). Each App Server process receives only the variables its route
+references, plus an allowlisted operating-system and toolchain environment and
+any proxy variables. The runtime's shell-environment policy removes the route
+credential, other credential-like names and proxy variables from commands the
+model runs.
 
 ## Recovery and what Broker stores
 

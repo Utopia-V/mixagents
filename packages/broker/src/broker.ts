@@ -1,11 +1,15 @@
 import type { EventEmitter } from "node:events";
+import { stat } from "node:fs/promises";
 
 import { RuntimeManager } from "./app-server.js";
 import {
+  defaultConfigPath,
+  defaultCredentialsPath,
   loadConfig,
-  materializeCredentialEnvironment,
+  loadCredentialEnvironment,
   requireAccess,
   requireRoute,
+  resolveWorkspace,
   routeView,
   validateWorkspace,
 } from "./config.js";
@@ -97,14 +101,49 @@ async function waitForRuntimeUpdate(
   });
 }
 
+async function fileSignature(filePath: string): Promise<string> {
+  try {
+    const info = await stat(filePath);
+    return `${info.ino}:${info.size}:${info.mtimeMs}:${info.mode}`;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? "missing" : `error:${code ?? "unknown"}`;
+  }
+}
+
+async function configFingerprint(
+  configPath: string,
+  baseEnvironment: NodeJS.ProcessEnv,
+): Promise<string> {
+  const credentials = defaultCredentialsPath(configPath, baseEnvironment);
+  const [configSig, credSig] = await Promise.all([
+    fileSignature(configPath),
+    fileSignature(credentials.path),
+  ]);
+  return `${configPath}|${configSig}|${credentials.path}|${credSig}`;
+}
+
 export class Broker {
-  readonly config: BrokerConfig;
-  readonly #environment: NodeJS.ProcessEnv;
+  #config: BrokerConfig;
+  readonly #configPath: string;
+  readonly #baseEnvironment: NodeJS.ProcessEnv;
+  #environment: NodeJS.ProcessEnv;
+  #fingerprint: string;
   readonly #runtimes: RuntimeManager;
 
-  private constructor(config: BrokerConfig, options: BrokerOptions) {
-    this.config = config;
-    this.#environment = options.environment ?? process.env;
+  private constructor(
+    config: BrokerConfig,
+    configPath: string,
+    baseEnvironment: NodeJS.ProcessEnv,
+    environment: NodeJS.ProcessEnv,
+    fingerprint: string,
+    options: BrokerOptions,
+  ) {
+    this.#config = config;
+    this.#configPath = configPath;
+    this.#baseEnvironment = baseEnvironment;
+    this.#environment = environment;
+    this.#fingerprint = fingerprint;
     this.#runtimes = new RuntimeManager(
       config.dataDir,
       config.codexBin,
@@ -113,12 +152,48 @@ export class Broker {
     );
   }
 
+  get config(): BrokerConfig {
+    return this.#config;
+  }
+
   static async create(options: BrokerOptions = {}): Promise<Broker> {
-    const environment = materializeCredentialEnvironment(
-      options.environment ?? process.env,
+    const baseEnvironment = options.environment ?? process.env;
+    const configPath = options.configPath ?? defaultConfigPath(baseEnvironment);
+    const fingerprint = await configFingerprint(configPath, baseEnvironment);
+    const environment = await loadCredentialEnvironment(configPath, baseEnvironment);
+    const config = await loadConfig(configPath, environment);
+    return new Broker(
+      config,
+      configPath,
+      baseEnvironment,
+      environment,
+      fingerprint,
+      options,
     );
-    const config = await loadConfig(options.configPath, environment);
-    return new Broker(config, { ...options, environment });
+  }
+
+  async reload(): Promise<boolean> {
+    const fingerprint = await configFingerprint(
+      this.#configPath,
+      this.#baseEnvironment,
+    );
+    if (fingerprint === this.#fingerprint) {
+      return false;
+    }
+    const environment = await loadCredentialEnvironment(
+      this.#configPath,
+      this.#baseEnvironment,
+    );
+    const config = await loadConfig(this.#configPath, environment);
+    this.#config = config;
+    this.#environment = environment;
+    this.#fingerprint = fingerprint;
+    await this.#runtimes.updateConfiguration(
+      config.dataDir,
+      config.codexBin,
+      environment,
+    );
+    return true;
   }
 
   routes(): RouteView[] {
@@ -144,11 +219,14 @@ export class Broker {
       );
     }
     const access = requireAccess(route, input.access);
-    const cwd = await validateWorkspace(
-      cwdInput,
-      this.config.workspaceRoots,
-      input.clientRoots ?? [],
-    );
+    const cwd =
+      access === "read-only"
+        ? await resolveWorkspace(cwdInput)
+        : await validateWorkspace(
+            cwdInput,
+            this.config.workspaceRoots,
+            input.clientRoots ?? [],
+          );
     const runtime = await this.#runtimes.forRoute(route, access);
     return runtime.startAgent(task, cwd);
   }

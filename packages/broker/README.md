@@ -35,9 +35,8 @@ approaches:
 - a provider endpoint compatible with the OpenAI Responses API;
 - an API key for each route.
 
-CI runs Broker against the latest stable Codex every week, with a mock provider
-in place of a real one; that was Codex `0.170.0` when this was written. The one
-run against a real provider used Codex `0.151` with OpenCode Go.
+CI runs Broker against the latest stable Codex every week with a local mock
+provider so upstream App Server protocol changes show up early.
 
 ## Install
 
@@ -136,15 +135,18 @@ Completions. DeepSeek's own API documents Chat Completions and
 Anthropic-format endpoints but no Responses endpoint, and using it directly as
 a route has not been verified in this repository.
 
-`workspaceRoots` is optional. Its entries preauthorize fixed directories and
-are merged with roots provided by the MCP client. When `cwd` is outside those
-roots, Broker asks for confirmation before the first dispatch. Approval covers
-that canonical directory and its descendants for the current MCP connection;
-it is not written to configuration. Clients that cannot show MCP elicitation
-must configure `workspaceRoots` explicitly.
+`workspaceRoots` is optional and applies to `workspace-write` dispatches,
+merged with roots provided by the MCP client. Read-only dispatches run in any
+readable absolute directory without a prompt. When a `workspace-write` call
+targets a `cwd` outside those roots, Broker asks for confirmation before the
+first dispatch. Approval covers that canonical directory and its descendants
+for the current MCP connection and is not written to configuration. Clients
+that cannot show MCP elicitation must configure `workspaceRoots` explicitly for
+`workspace-write`.
 
 `maxAccess` is the route's upper permission limit; each dispatch still defaults
-to `read-only`.
+to `read-only`. Edits to `broker.json` or `credentials.json` are reloaded on
+the next `routes` or `spawn_agent` call without restarting Codex.
 
 Use `MIXAGENTS_BROKER_CONFIG` to select another absolute configuration path.
 Runtime state defaults to `~/.local/state/mixagents-broker` on Linux/macOS
@@ -159,9 +161,8 @@ available, set the top-level `codexBin` field or
 
 ## Configure credentials
 
-The process that starts Codex must provide
-`MIXAGENTS_BROKER_CREDENTIALS_JSON`. Its value is a JSON object whose keys are
-the environment-variable names referenced by routes:
+Credentials map the environment-variable names referenced by your routes to
+secrets in a JSON object:
 
 ```json
 {
@@ -170,14 +171,28 @@ the environment-variable names referenced by routes:
 }
 ```
 
-Inject this value with the launcher or secret manager used to start Codex.
-Keep credentials out of `broker.json`, prompts, shell history, screenshots,
-and the repository. A route is unavailable when one of its referenced
-credentials is missing.
+You can supply them in two ways:
 
-The Broker process expands the map in memory. Each App Server runtime receives
-only the credentials referenced by its route, and those variables are removed
-from model-generated shell commands.
+- **Credentials file (simplest for Codex Desktop):** create `credentials.json`
+  beside `broker.json` (`~/.config/mixagents/credentials.json` on Linux/macOS,
+  `%APPDATA%\MixAgents\credentials.json` on Windows, or point
+  `MIXAGENTS_BROKER_CREDENTIALS_FILE` at another path). On Linux and macOS the
+  file must be owner-only (`chmod 600`); Broker refuses to load a group- or
+  world-accessible file.
+- **Environment variables (stronger isolation across routes):** inject
+  `MIXAGENTS_BROKER_CREDENTIALS_JSON` (or the route variables directly) from
+  the launcher or secret manager that starts Codex.
+
+When both are present, environment variables take precedence (direct variables
+> `MIXAGENTS_BROKER_CREDENTIALS_JSON` > `credentials.json`). Keep credentials
+out of `broker.json`, prompts, shell history, screenshots, and the repository.
+A route is unavailable when a referenced credential is missing.
+
+Broker expands credentials in memory, passes each App Server runtime only the
+variables its route references, and filters them out of model-generated shell
+commands. Storing keys in `credentials.json` shares the same local read surface
+as `~/.codex/auth.json`: Codex's `read-only` sandbox does not guarantee files
+outside `cwd` are unreadable. See [SECURITY.md](SECURITY.md#credentials).
 
 ## Use
 
@@ -201,8 +216,9 @@ parent conversation is not copied automatically.
 Managed agents use the supplied workspace. A completed, failed, or interrupted
 turn keeps the same agent thread available for follow-up input.
 
-Pass the current workspace's absolute path as `cwd`. An unlisted workspace is
-used only after the host approves it; declining the prompt starts no worker.
+Pass the current workspace's absolute path as `cwd`. Read-only tasks run in any
+readable directory; `workspace-write` asks the host to approve an unlisted
+workspace and starts no worker if declined.
 
 ## Linux sandbox
 

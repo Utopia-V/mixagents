@@ -30,9 +30,8 @@ Codex 里同时使用多个供应商的人，通常采用以下三种做法之�
 - 与 OpenAI Responses API 兼容的供应商 endpoint；
 - 每条 route 对应的 API key。
 
-CI 每周用最新的稳定版 Codex 运行一次 Broker，模型由 mock provider 代替，本文写作时
-是 Codex `0.170.0`。唯一一次对真实 provider 的运行使用的是 Codex `0.151` 与
-OpenCode Go。
+CI 每周用最新的稳定版 Codex 和测试内置的 mock provider 运行一次 Broker，用于尽早发现
+上游 App Server 协议变化。
 
 ## 安装
 
@@ -123,12 +122,15 @@ DeepSeek V4.1 Flash 这类原生使用 Chat Completions 的模型，由 OpenCode
 DeepSeek 官方 API 的文档只列出 Chat Completions 和 Anthropic 格式的 endpoint，没有
 Responses endpoint；本仓库没有验证过把它直接配置为 route。
 
-`workspaceRoots` 是可选的固定目录预授权，并会与 MCP client 提供的 roots 合并。`cwd`
-不在这些目录内时，Broker 会在第一次派发前请求确认。确认后只在当前 MCP 连接内授权
-该目录的规范化真实路径及其子目录，不会写回配置。无法显示 MCP elicitation 的 client
-仍需显式配置 `workspaceRoots`。
+`workspaceRoots` 是可选的固定目录预授权，仅对 `workspace-write` 派发生效，并与
+MCP client 提供的 roots 合并。只读任务接受任意可读的绝对目录，无需弹窗确认；
+`workspace-write` 的 `cwd` 不在已授权目录内时，Broker 会在第一次派发前请求确认。
+确认后只在当前 MCP 连接内授权该目录的规范化真实路径及其子目录，不会写回配置。
+无法显示 MCP elicitation 的 client 如需 `workspace-write`，可显式配置 `workspaceRoots`。
 
-`maxAccess` 是 route 的权限上限，每次派发仍默认使用 `read-only`。
+`maxAccess` 是 route 的权限上限，每次派发仍默认使用 `read-only`。修改 `broker.json`
+或 `credentials.json` 后，下一次调用 `routes` 或 `spawn_agent` 会自动重新加载，
+不需要重启 Codex 会话。
 
 用 `MIXAGENTS_BROKER_CONFIG` 可以指定其他绝对配置路径。runtime state 在
 Linux/macOS 默认位于 `~/.local/state/mixagents-broker`，在 Windows 默认位于
@@ -141,8 +143,7 @@ Broker 通常会自动解析 Codex 可执行文件。Windows 上通过 npm 安�
 
 ## 配置凭据
 
-启动 Codex 的进程需要提供 `MIXAGENTS_BROKER_CREDENTIALS_JSON`。它是一个 JSON
-object，key 与 route 中引用的环境变量名对应：
+凭据以 JSON object 形式把 route 中引用的环境变量名映射到密钥值：
 
 ```json
 {
@@ -151,12 +152,24 @@ object，key 与 route 中引用的环境变量名对应：
 }
 ```
 
-通过启动 Codex 的 launcher 或 secret manager 注入这个值。不要把凭据写入
-`broker.json`、prompt、shell history、截图或仓库。route 引用的凭据缺失时，该 route
-不可用。
+有两种提供方式，可以按使用环境选择：
 
-Broker 只在内存中展开凭据映射。每个 App Server runtime 只获得当前 route 引用的凭据，
-模型生成的 shell command 不会继承这些变量。
+- **凭据文件（桌面版 Codex 更方便）**：在 `broker.json` 同目录下创建 `credentials.json`
+  （Linux/macOS 为 `~/.config/mixagents/credentials.json`，Windows 为
+  `%APPDATA%\MixAgents\credentials.json`，也可用 `MIXAGENTS_BROKER_CREDENTIALS_FILE`
+  指定其他路径）。在 Linux/macOS 上必须限制为仅当前用户可读写（`chmod 600`），否则
+  Broker 会拒绝读取。
+- **环境变量（多 route 隔离更强）**：通过启动 Codex 的 launcher 或 secret manager 注入
+  `MIXAGENTS_BROKER_CREDENTIALS_JSON`，或直接注入对应的环境变量。
+
+两种方式同时存在时，环境变量优先于凭据文件（直接环境变量 > `MIXAGENTS_BROKER_CREDENTIALS_JSON` >
+`credentials.json`）。不要把凭据写进 `broker.json`、prompt、shell history、截图或仓库；
+route 引用的凭据缺失时，该 route 不可用。
+
+Broker 只在内存中展开凭据，每个 App Server runtime 仅获得当前 route 引用的环境变量，
+且模型生成的 shell command 不会继承这些变量。磁盘上的 `credentials.json` 与
+`~/.codex/auth.json` 处在相同的可读范围内：Codex 的 `read-only` sandbox 不保证 `cwd`
+之外的文件不可读，详见 [SECURITY.md](SECURITY.md#credentials)。
 
 ## 使用
 
@@ -178,8 +191,8 @@ context 会发送给该 provider，parent conversation 不会被自动复制。
 managed Agent 直接使用传入的 workspace。一次 turn 完成、失败或中断后，仍可在同一个
 Agent thread 中继续发送消息。
 
-`cwd` 应传入当前 workspace 的绝对路径。未预授权的 workspace 只有在 host 确认后才会
-使用；拒绝确认不会启动 worker。
+`cwd` 应传入当前 workspace 的绝对路径。`read-only` 任务可直接运行在任意可读目录；
+`workspace-write` 在未预授权的目录运行前会请求确认，拒绝则不启动 worker。
 
 ## Linux sandbox
 

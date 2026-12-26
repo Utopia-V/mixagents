@@ -29,10 +29,11 @@ provider and returns its final text to you.
    and all of `task` goes to the provider, so include what the work needs and
    no more.
 6. Call `mcp__broker__spawn_agent` with the route, the task and the
-   workspace's absolute path as `cwd`. For a workspace that is not
-   preauthorised, the host asks the user to allow it. That prompt is how the
-   user controls where workers go, so after a decline wait for their direction,
-   and leave `workspaceRoots` in the configuration to them.
+   workspace's absolute path as `cwd`. Read-only tasks run directly; for a
+   `workspace-write` task in a workspace that is not preauthorised, the host
+   asks the user to allow it. That prompt is how the user controls where
+   workers can write, so after a decline wait for their direction, and leave
+   `workspaceRoots` in the configuration to them.
 7. Carry on with work that does not depend on the result, and call
    `mcp__broker__wait_agent` when you need it.
 
@@ -78,5 +79,6 @@ worktree first and pass it as `cwd`.
 When a worker asks to run a command or make a change its sandbox does not
 allow, the user gets an approval prompt while you are in `wait_agent`, and
 approving runs that request outside the sandbox. Credentials come from the
-environment Codex was started with, never from tool arguments; if a route is
-missing or lacks credentials, tell the user what to configure.
+environment Codex was started with or the user's local Broker credentials file,
+never from tool arguments; if a route is missing or lacks credentials, tell the
+user what to configure.

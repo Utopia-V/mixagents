@@ -1,8 +1,5 @@
 {
   "defaultRoute": "opencode-deepseek-flash",
-  "workspaceRoots": [
-    "/absolute/path/to/projects"
-  ],
   "routes": {
     "opencode-deepseek-flash": {
       "description": "Fast, low-cost worker for bounded review, extraction, and coding tasks.",
