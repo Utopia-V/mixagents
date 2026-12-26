@@ -14,40 +14,87 @@ function record(value: unknown): value is Record<string, unknown> {
 // Use App Server's native sandbox for the worker tools. Only accept exact
 // built-in profiles we can express there. Never discard a custom deny rule.
 function managedRoots(profile: Record<string, unknown>): string[] | undefined {
-  const fs = profile.file_system;
-  if (!record(fs) || !Array.isArray(fs.entries)) return;
-  const roots: string[] = [];
+  if (
+    Object.keys(profile).length !== 3 ||
+    profile.type !== "managed" ||
+    profile.network !== "restricted" ||
+    !record(profile.file_system) ||
+    Object.keys(profile.file_system).length !== 2 ||
+    profile.file_system.type !== "restricted" ||
+    !Array.isArray(profile.file_system.entries)
+  ) {
+    return;
+  }
+  const entries = profile.file_system.entries;
   const special = (kind: string) => ({ type: "special", value: { kind } });
   const absolute = (name: string) => ({ type: "path", path: name });
-  const expected: unknown[] = [{ path: special("root"), access: "read" }];
-  for (const entry of fs.entries) {
-    const name = entry?.path?.path;
-    if (entry?.access === "write" && typeof name === "string" && path.isAbsolute(name)) {
-      roots.push(name);
-      expected.push({ path: absolute(name), access: "write" });
-    }
+  if (
+    entries.length === 0 ||
+    !isDeepStrictEqual(entries[0], { path: special("root"), access: "read" })
+  ) {
+    return;
   }
-  if (roots.length) {
-    expected.push(
-      { path: special("slash_tmp"), access: "write" },
-      { path: special("tmpdir"), access: "write" },
-    );
-    for (const dir of [".git", ".agents", ".codex", ".aws"]) {
-      for (const root of roots) {
-        expected.push({
-          path: absolute(path.join(root, dir)),
-          access: "read",
-          missing_path_behavior: "skip",
-        });
+
+  const roots: string[] = [];
+  const rootSet = new Set<string>();
+  let hasSlashTmp = false;
+  let hasTmpdir = false;
+  const protectedSeen = new Set<string>();
+
+  for (let i = 1; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!record(entry)) return;
+    if (isDeepStrictEqual(entry, { path: special("slash_tmp"), access: "write" })) {
+      hasSlashTmp = true;
+      continue;
+    }
+    if (isDeepStrictEqual(entry, { path: special("tmpdir"), access: "write" })) {
+      hasTmpdir = true;
+      continue;
+    }
+    const entryPath = record(entry.path) ? entry.path.path : undefined;
+    if (
+      typeof entryPath === "string" &&
+      path.isAbsolute(entryPath) &&
+      isDeepStrictEqual(entry, { path: absolute(entryPath), access: "write" })
+    ) {
+      if (!rootSet.has(entryPath)) {
+        rootSet.add(entryPath);
+        roots.push(entryPath);
       }
+      continue;
+    }
+    if (
+      typeof entryPath === "string" &&
+      path.isAbsolute(entryPath) &&
+      isDeepStrictEqual(entry, {
+        path: absolute(entryPath),
+        access: "read",
+        missing_path_behavior: "skip",
+      })
+    ) {
+      protectedSeen.add(entryPath);
+      continue;
+    }
+    return;
+  }
+
+  if (roots.length === 0) {
+    return !hasSlashTmp && !hasTmpdir && protectedSeen.size === 0 ? [] : undefined;
+  }
+  if (!hasSlashTmp || !hasTmpdir) return;
+
+  const expectedProtected = new Set<string>();
+  for (const dir of [".git", ".agents", ".codex", ".aws"]) {
+    for (const root of roots) {
+      expectedProtected.add(path.join(root, dir));
     }
   }
-  const standard = {
-    type: "managed",
-    network: "restricted",
-    file_system: { type: "restricted", entries: expected },
-  };
-  return isDeepStrictEqual(profile, standard) ? roots : undefined;
+  if (protectedSeen.size !== expectedProtected.size) return;
+  for (const expectedPath of expectedProtected) {
+    if (!protectedSeen.has(expectedPath)) return;
+  }
+  return roots;
 }
 
 const stateFields = new Set([

@@ -72,11 +72,12 @@ function message(id, text) {
 // GitHub's ubuntu-latest), and the credential filter is applied to the
 // command environment either way. The escalation reaches the test as an
 // approval request, which it accepts.
-function shellCall(tools, callId) {
+function commandCall(tools, callId, command, escalate = false) {
   const byName = new Map(
     (Array.isArray(tools) ? tools : []).filter((tool) => tool?.name).map((tool) => [tool.name, tool]),
   );
   const escalation = (tool) => {
+    if (!escalate) return {};
     const option = tool.parameters?.properties?.sandbox_permissions;
     return Array.isArray(option?.enum) && option.enum.includes("require_escalated")
       ? { sandbox_permissions: "require_escalated", justification: "Broker credential-filter check" }
@@ -87,7 +88,7 @@ function shellCall(tools, callId) {
       type: "function_call",
       name: "exec_command",
       call_id: callId,
-      arguments: JSON.stringify({ cmd: "env", yield_time_ms: 5000, ...escalation(byName.get("exec_command")) }),
+      arguments: JSON.stringify({ cmd: command, yield_time_ms: 5000, ...escalation(byName.get("exec_command")) }),
     };
   }
   if (byName.has("shell_command")) {
@@ -95,10 +96,14 @@ function shellCall(tools, callId) {
       type: "function_call",
       name: "shell_command",
       call_id: callId,
-      arguments: JSON.stringify({ command: "env", ...escalation(byName.get("shell_command")) }),
+      arguments: JSON.stringify({ command, ...escalation(byName.get("shell_command")) }),
     };
   }
   return undefined;
+}
+
+function shellCall(tools, callId) {
+  return commandCall(tools, callId, "env", true);
 }
 
 export async function startMockProvider() {
@@ -177,6 +182,20 @@ export async function startMockProvider() {
           return;
         }
         finish(response, id, [message(`msg_${counter}`, "mock: environment received")]);
+        return;
+      }
+      const runCommand = /\[\[cmd:([^\]]+)\]\]/.exec(record.userText)?.[1];
+      if (runCommand) {
+        if (record.functionOutputs.length === 0) {
+          const call = commandCall(body?.tools, `call_cmd_${counter}`, runCommand, false);
+          if (call) {
+            finish(response, id, [call]);
+            return;
+          }
+          finish(response, id, [message(`msg_${counter}`, "mock: no shell tool")]);
+          return;
+        }
+        finish(response, id, [message(`msg_${counter}`, "mock: command finished")]);
         return;
       }
       const marker = /\[\[reply:([^\]]*)\]\]/.exec(record.userText)?.[1] ?? "ok";

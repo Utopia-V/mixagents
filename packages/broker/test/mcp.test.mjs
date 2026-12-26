@@ -320,6 +320,20 @@ test("inherited workspace cannot be widened by approved roots or a directory lin
     assert.equal((await spawn(dir, policy)).structuredContent.code, "access_denied");
   }
   assert.match((await spawn(workspace, policy)).structuredContent.agentId, /-rw-/);
+
+  // Duplicate writable root entries (as Codex emits for --add-dir / writable_roots) stay recognized.
+  const multi = managedProfile(workspace);
+  multi.file_system.entries.splice(2, 0, { path: { type: "path", path: outside }, access: "write" });
+  multi.file_system.entries.splice(5, 0, { path: { type: "path", path: outside }, access: "write" });
+  for (const name of [".git", ".agents", ".codex", ".aws"]) {
+    multi.file_system.entries.push({
+      path: { type: "path", path: path.join(outside, name) },
+      access: "read",
+      missing_path_behavior: "skip",
+    });
+  }
+  assert.match((await spawn(outside, multi)).structuredContent.agentId, /-rw-/);
+
   policy.file_system.entries.push({ path: { type: "path", path: workspace }, access: "none" });
   assert.equal((await spawn(workspace, policy)).structuredContent.code, "inheritance_unavailable");
   assert.equal(client.elicitationRequests.length, 0);

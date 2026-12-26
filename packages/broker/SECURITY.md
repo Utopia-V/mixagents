@@ -61,17 +61,19 @@ when other local files must stay out of the provider's reach.
 
 An operator who sets `maxAccess` to `inherit` on a route delegates the
 calling Codex sandbox to that provider. Only use this with trusted local
-stdio clients and trusted providers. A full-access caller can start an
-unsandboxed worker, which can run commands, read sensitive files and modify
-files outside the project without a directory prompt. The built-in read-only
-profile also allows reads outside the workspace.
+stdio clients and trusted providers. A full-access caller starts an
+unsandboxed worker with `approvalPolicy: "untrusted"`, so untrusted commands
+and file writes still go through host approval (and are declined when the host
+cannot show approvals) instead of bypassing the parent's approval gate. The
+built-in read-only profile still allows reads outside the workspace.
 
 The local MCP client supplies authority on each tool call. A client that can
 forge the transport can impersonate the host. Do not expose the server to
-untrusted clients. Inherited workers use `approvalPolicy: "never"` and do
-not request additional permissions. Another thread or a changed sandbox
-cannot resume or control them through Broker. Other programs running as
-the same OS user can still access local history.
+untrusted clients. Sandboxed inherited workers (`read-only` and
+`workspace-write`) use `approvalPolicy: "never"` and cannot request sandbox
+exceptions. Another thread or a changed sandbox cannot resume or control
+inherited workers through Broker. Other programs running as the same OS user
+can still access local history.
 
 Workers on fixed routes run in Codex's `read-only` sandbox unless the call asks for
 `workspace-write` and the route's `maxAccess` allows it. A `workspace-write`

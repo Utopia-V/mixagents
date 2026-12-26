@@ -72,11 +72,12 @@ reporting them as fact.
 ## Access
 
 If `maxAccess` is `inherit`, check `effectiveAccess` in `routes`. Full access
-allows commands and writes outside the workspace without confirmation.
-Omit `access` by default. You may explicitly narrow a task to `read-only`
-or `workspace-write`. If `permissionError` is `inheritance_unavailable`,
-report that the host provided no supported sandbox. Do not retry with
-broader permissions. Use the same calling thread and sandbox for follow-ups.
+runs unsandboxed with `approvalPolicy: "untrusted"`, so untrusted commands and
+writes require user approval during `wait_agent`. Omit `access` by default. You
+may explicitly narrow a task to `read-only` or `workspace-write`. If
+`permissionError` is `inheritance_unavailable`, report that the host provided
+no supported sandbox. Do not retry with broader permissions. Use the same
+calling thread and sandbox for follow-ups.
 
 On fixed routes workers are read-only unless you pass `access: "workspace-write"`, which the
 route must allow; ask for it only when the task is to change files. Workers

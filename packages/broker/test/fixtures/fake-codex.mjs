@@ -350,7 +350,8 @@ function handle(request) {
       cwd: thread.cwd,
       runtimeWorkspaceRoots: params.runtimeWorkspaceRoots ?? [thread.cwd],
       instructionSources: [],
-      approvalPolicy: params.approvalPolicy,
+      approvalPolicy:
+        params.model === "force-never-approval" ? "never" : params.approvalPolicy,
       approvalsReviewer: "user",
       sandbox: mockSandbox(params.model === "force-wider-sandbox" ? "danger-full-access" : params.sandbox),
       activePermissionProfile: null,
@@ -393,7 +394,8 @@ function handle(request) {
       thread: threadPayload(thread, { includeTurns: true }),
       model: thread.model,
       modelProvider: thread.modelProvider,
-      approvalPolicy: params.approvalPolicy,
+      approvalPolicy:
+        params.model === "force-never-approval" ? "never" : params.approvalPolicy,
       sandbox: mockSandbox(params.sandbox),
       runtimeWorkspaceRoots: params.runtimeWorkspaceRoots ?? [thread.cwd],
       cwd: thread.cwd,

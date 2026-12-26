@@ -169,7 +169,11 @@ export async function resolveInteraction(
       return;
     }
     if (method === "item/fileChange/requestApproval") {
-      if (interaction.access !== "workspace-write" || params.grantRoot != null) {
+      if (
+        (interaction.access !== "workspace-write" &&
+          interaction.access !== "danger-full-access") ||
+        (interaction.access === "workspace-write" && params.grantRoot != null)
+      ) {
         interaction.resolve({ decision: "decline" });
         return;
       }
@@ -200,7 +204,10 @@ export async function resolveInteraction(
       return;
     }
     if (method === "applyPatchApproval") {
-      if (interaction.access !== "workspace-write") {
+      if (
+        interaction.access !== "workspace-write" &&
+        interaction.access !== "danger-full-access"
+      ) {
         interaction.resolve({
           decision: { denied: { rejection: "Route is read-only" } },
         });

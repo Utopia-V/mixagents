@@ -120,8 +120,11 @@ App Server provides the worker's execution sandbox. Wrapping the provider
 client itself in a network-restricted shell sandbox would also cut off its
 model connection and writes to its private Codex home. Broker requests
 the matching native mode and writable roots on start and resume, then checks
-the result before sending a turn. The MCP contract carries no approval policy,
-so inherited workers use `never` and cannot request additional permissions.
+the result before sending a turn. The MCP contract carries no approval policy:
+sandboxed inherited modes (`read-only` and `workspace-write`) use `never` and
+refuse sandbox exceptions, while `danger-full-access` uses `untrusted` so
+untrusted commands and file changes still require host approval rather than
+silently bypassing a parent session's approval policy.
 
 The runtime identity includes the selected access and a digest of the calling
 thread, launcher and complete sandbox state. All operations, even listing
@@ -214,6 +217,7 @@ credential is still available.
 | A command that needs escalation reaches Broker as `item/commandExecution/requestApproval` | `npm run test:codex` (credential-filter check) |
 | The shell-environment policy filters the route credential from worker commands | `npm run test:codex` |
 | `thread/read` with `includeTurns` and the history hydration in `thread/resume` keep working | `npm run test:codex`; App Server marks both deprecated in favour of `thread/turns/list`, and Broker has not moved yet |
+| `codex/sandbox-state` metadata and `approvalPolicy: "untrusted"` on `thread/start`/`thread/resume` keep working | `npm run test:codex` (inherited route checks) |
 
 `npm run test:codex` runs the built server against the real `codex` with a mock
 Responses provider. CI runs it weekly against the latest stable Codex, on

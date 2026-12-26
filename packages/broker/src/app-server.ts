@@ -85,11 +85,15 @@ function tomlInlineStringMap(values: Record<string, string>): string {
   return `{ ${entries.join(", ")} }`;
 }
 
-export function renderRuntimeConfig(route: RouteConfig): string {
+export function renderRuntimeConfig(route: RouteConfig, access?: Access): string {
+  const approvalPolicy =
+    route.maxAccess === "inherit" && access !== "danger-full-access"
+      ? "never"
+      : "on-request";
   const lines = [
     `model = ${tomlString(route.model)}`,
     `model_provider = ${tomlString(route.provider)}`,
-    route.maxAccess === "inherit" ? 'approval_policy = "never"' : 'approval_policy = "on-request"',
+    `approval_policy = ${tomlString(approvalPolicy)}`,
   ];
   if (route.reasoningEffort) {
     lines.push(`model_reasoning_effort = ${tomlString(route.reasoningEffort)}`);
@@ -406,7 +410,7 @@ export class AppServerRuntime extends EventEmitter {
     await chmod(this.spec.directory, 0o700).catch(() => undefined);
     await atomicWrite(
       path.join(this.spec.directory, RUNTIME_CONFIG_FILE),
-      renderRuntimeConfig(this.route),
+      renderRuntimeConfig(this.route, this.access),
     );
     await atomicWrite(
       path.join(this.spec.directory, RUNTIME_METADATA_FILE),
@@ -533,15 +537,17 @@ export class AppServerRuntime extends EventEmitter {
   #permissionParams() {
     const { inherited } = this.spec.metadata;
     if (!inherited) return { approvalPolicy: "on-request", sandbox: this.access };
-    // MCP conveys the sandbox, not the parent's approval policy. Do not
-    // independently grant or request exceptions to that sandbox.
+    // MCP conveys the sandbox, not the parent's approval policy. Under
+    // danger-full-access, require approval for untrusted commands and writes so
+    // an inherited worker cannot silently bypass a parent's approval gate; under
+    // sandboxed modes, set "never" so the worker cannot request sandbox escapes.
     return {
-      approvalPolicy: "never",
+      approvalPolicy: this.access === "danger-full-access" ? "untrusted" : "never",
       sandbox: this.access,
       ...(this.access === "workspace-write" && inherited.workspaceRoots.length
         ? { runtimeWorkspaceRoots: inherited.workspaceRoots }
         : {}),
-      ...(process.platform === "win32" && this.access === "workspace-write"
+      ...(process.platform === "win32" && this.access !== "danger-full-access"
         ? { config: { "windows.sandbox": "unelevated" } }
         : {}),
     };
@@ -555,8 +561,10 @@ export class AppServerRuntime extends EventEmitter {
       "workspace-write": "workspaceWrite",
       "read-only": "readOnly",
     }[this.access];
+    const expectedApproval =
+      this.access === "danger-full-access" ? "untrusted" : "never";
     const sandbox = isRecord(response) ? response.sandbox : null;
-    if (isRecord(response) && response.approvalPolicy === "never" &&
+    if (isRecord(response) && response.approvalPolicy === expectedApproval &&
         isRecord(sandbox) && sandbox.type === expected) {
       if (this.access === "danger-full-access") return;
       if (sandbox.networkAccess === false) {
@@ -926,7 +934,7 @@ export class AppServerRuntime extends EventEmitter {
       );
     }
     agent.lastHeardAt = Date.now();
-    if (this.spec.metadata.inherited && (
+    if (this.spec.metadata.inherited && this.access !== "danger-full-access" && (
       method.endsWith("/requestApproval") || method === "execCommandApproval" ||
       method === "applyPatchApproval"
     )) {

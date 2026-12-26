@@ -158,15 +158,17 @@ A tool call cannot grant itself full access.
 
 | Calling session | Worker when `access` is omitted |
 | --- | --- |
-| Read-only | Can read files, cannot write |
-| Workspace-write | Uses the caller's writable roots, including for nested worktrees |
-| Full access | Can run commands and write outside the workspace without confirmation |
+| Read-only | Can read files, cannot write (`approvalPolicy: "never"`) |
+| Workspace-write | Uses the caller's writable roots, including nested worktrees (`approvalPolicy: "never"`) |
+| Full access | Runs unsandboxed, with `approvalPolicy: "untrusted"` so untrusted commands and writes still require approval |
 
 Inherited routes use the host's sandbox in place of `workspaceRoots` and
-directory prompts. The host does not supply approval policy. Broker sets
-`approvalPolicy` to `never` and refuses requests for extra permissions.
-Workers remain bound to the issuing thread and sandbox across follow-ups.
-Changing either requires a new worker.
+directory prompts. Because MCP metadata does not carry the parent's approval
+policy, sandboxed modes (`read-only` and `workspace-write`) use
+`approvalPolicy: "never"` and refuse sandbox escapes, while `danger-full-access`
+uses `approvalPolicy: "untrusted"` so an inherited worker cannot silently bypass
+the parent's approval gate. Workers remain bound to the issuing thread and
+sandbox across follow-ups; changing either requires a new worker.
 
 This mode targets the built-in local stdio profiles tested on Codex 0.179.0.
 If Codex omits sandbox metadata or supplies an unrecognized policy, `routes`

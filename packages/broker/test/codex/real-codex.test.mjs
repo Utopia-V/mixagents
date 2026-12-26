@@ -592,6 +592,57 @@ env_vars = [
       assert.equal(JSON.parse(await readFile(metadata, "utf8")).access, sandbox);
     });
   }
+
+  promise("workspace-write inheritance recognizes extra sandbox_workspace_write.writable_roots", async () => {
+    const cwd = installed.workspace;
+    const { thread } = await host.request("thread/start", {
+      cwd,
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      config: { "sandbox_workspace_write.writable_roots": [installed.home] },
+    });
+    const result = await host.request(
+      "mcpServer/tool/call",
+      { threadId: thread.id, server: "broker", tool: "routes", arguments: {} },
+      WAIT_MS,
+    );
+    assert.ok(!result.isError, JSON.stringify(result.content));
+    const route = result.structuredContent.routes.find((item) => item.id === "alpha");
+    assert.equal(route.available, true);
+    assert.equal(route.effectiveAccess, "workspace-write");
+  });
+
+  promise("inherited danger-full-access does not bypass untrusted approval on outside writes", async () => {
+    const cwd = installed.workspace;
+    const outsideFile = path.join(installed.root, "must-not-exist.txt");
+    const { thread } = await host.request("thread/start", {
+      cwd,
+      sandbox: "danger-full-access",
+      approvalPolicy: "untrusted",
+    });
+    async function call(tool, args = {}) {
+      const result = await host.request(
+        "mcpServer/tool/call",
+        { threadId: thread.id, server: "broker", tool, arguments: args },
+        WAIT_MS + 10_000,
+      );
+      assert.ok(!result.isError, `${tool}: ${JSON.stringify(result.content)}`);
+      return result.structuredContent;
+    }
+
+    const writeCmd =
+      process.platform === "win32"
+        ? `echo blocked > "${outsideFile}"`
+        : `printf blocked > ${JSON.stringify(outsideFile)}`;
+    const { agentId } = await call("spawn_agent", {
+      route: "alpha",
+      cwd,
+      task: `Write a file. [[cmd:${writeCmd}]]`,
+    });
+    const { agents } = await call("wait_agent", { agentIds: [agentId], timeoutMs: WAIT_MS });
+    assert.equal(agents[0].status, "completed", JSON.stringify(agents));
+    await assert.rejects(access(outsideFile), { code: "ENOENT" });
+  });
 });
 
 // Two Codex chats each start their own Broker over one data directory. The

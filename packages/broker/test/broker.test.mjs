@@ -114,6 +114,40 @@ test("inherited workers reject a wider sandbox returned by App Server before tur
   }
 });
 
+test("inherited danger-full-access workers enforce untrusted approvalPolicy and relay approvals", async () => {
+  const host = { binding: "parent-full", access: "danger-full-access", workspaceRoots: [] };
+  const strict = await harness({ maxAccess: "inherit", model: "force-never-approval" });
+  try {
+    await assert.rejects(
+      strict.broker.spawnAgent({ route: "test-route", task: "must not run", cwd: strict.workspace }, host),
+      { code: "permission_mismatch" },
+    );
+  } finally {
+    await strict.close();
+  }
+
+  const app = await harness({ maxAccess: "inherit" });
+  try {
+    const spawned = await app.broker.spawnAgent(
+      { route: "test-route", task: "needs approval", cwd: app.workspace },
+      host,
+    );
+    const { runtimeId } = parseAgentId(spawned.agentId);
+    const runtimeConfig = await readFile(
+      path.join(app.dataDir, "runtimes", runtimeId, "config.toml"),
+      "utf8",
+    );
+    assert.match(runtimeConfig, /approval_policy = "on-request"/);
+
+    // Without an elicitor, untrusted approval requests are declined.
+    const declined = await app.broker.waitAgents([spawned.agentId], 2_000, {}, host);
+    assert.equal(declined.agents[0].status, "completed");
+    assert.equal(declined.agents[0].output, "approval:declined");
+  } finally {
+    await app.close();
+  }
+});
+
 test("routes are offline and expose the effective provider", async () => {
   const app = await harness();
   try {
