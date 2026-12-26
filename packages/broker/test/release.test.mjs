@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { access, readFile } from "node:fs/promises";
+import { access, cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { syncBrokerVersion } from "../scripts/sync-version.mjs";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 const repositoryRoot = path.resolve(packageRoot, "../..");
@@ -44,6 +47,9 @@ test("release metadata exposes one installable Broker plugin with aligned versio
   assert.ok(
     mcpConfig.mcpServers.broker.env_vars.includes("CODEX_MANAGED_PACKAGE_ROOT"),
   );
+  assert.ok(
+    mcpConfig.mcpServers.broker.env_vars.includes("MIXAGENTS_BROKER_CREDENTIALS_FILE"),
+  );
 
   await access(path.join(pluginRoot, ".codex-plugin", "plugin.json"));
   await access(path.join(pluginRoot, ".mcp.json"));
@@ -51,4 +57,39 @@ test("release metadata exposes one installable Broker plugin with aligned versio
   await access(path.join(pluginRoot, "skills", "broker", "SKILL.md"));
   await access(path.join(pluginRoot, "dist", "codex-process.js"));
   await access(path.join(pluginRoot, "dist", "server.js"));
+});
+
+test("version sync script aligns all four Broker manifests and validates semver", async () => {
+  const scratch = await mkdtemp(path.join(tmpdir(), "mixagents-version-sync-"));
+  try {
+    const targets = [
+      path.join("packages", "broker", "package.json"),
+      path.join("packages", "broker", "plugin", "mixagents-broker", "package.json"),
+      path.join("packages", "broker", "plugin", "mixagents-broker", ".codex-plugin", "plugin.json"),
+      path.join(".agents", "plugins", "marketplace.json"),
+    ];
+    for (const rel of targets) {
+      await cp(path.join(repositoryRoot, rel), path.join(scratch, rel), { recursive: true });
+    }
+
+    const updated = await syncBrokerVersion({ repositoryRoot: scratch, version: "0.3.0-rc.1" });
+    assert.equal(updated.version, "0.3.0-rc.1");
+    assert.equal(updated.changed.length, 4);
+
+    const verified = await syncBrokerVersion({ repositoryRoot: scratch, check: true });
+    assert.equal(verified.version, "0.3.0-rc.1");
+    assert.deepEqual(verified.changed, []);
+
+    const pluginManifest = await readJson(path.join(scratch, targets[2]));
+    const marketplace = await readJson(path.join(scratch, targets[3]));
+    assert.equal(pluginManifest.version, "0.3.0-rc.1");
+    assert.equal(marketplace.plugins[0].source.version, "0.3.0-rc.1");
+
+    await assert.rejects(
+      syncBrokerVersion({ repositoryRoot: scratch, version: "not-a-version" }),
+      /Invalid semver/,
+    );
+  } finally {
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5 });
+  }
 });
