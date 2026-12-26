@@ -314,6 +314,12 @@ function loadedThread(id, threadId) {
   return thread;
 }
 
+function mockSandbox(mode) {
+  if (mode === "danger-full-access") return { type: "dangerFullAccess" };
+  if (mode === "workspace-write") return { type: "workspaceWrite", networkAccess: false, writableRoots: [] };
+  return { type: "readOnly", networkAccess: false };
+}
+
 function handle(request) {
   const { id, method, params = {} } = request;
   if (method === "initialize") {
@@ -342,11 +348,11 @@ function handle(request) {
       modelProvider: thread.modelProvider,
       serviceTier: null,
       cwd: thread.cwd,
-      runtimeWorkspaceRoots: [thread.cwd],
+      runtimeWorkspaceRoots: params.runtimeWorkspaceRoots ?? [thread.cwd],
       instructionSources: [],
-      approvalPolicy: "never",
+      approvalPolicy: params.approvalPolicy,
       approvalsReviewer: "user",
-      sandbox: { type: "readOnly", access: { type: "fullAccess" } },
+      sandbox: mockSandbox(params.model === "force-wider-sandbox" ? "danger-full-access" : params.sandbox),
       activePermissionProfile: null,
       reasoningEffort: null,
       multiAgentMode: "explicitRequestOnly",
@@ -387,6 +393,10 @@ function handle(request) {
       thread: threadPayload(thread, { includeTurns: true }),
       model: thread.model,
       modelProvider: thread.modelProvider,
+      approvalPolicy: params.approvalPolicy,
+      sandbox: mockSandbox(params.sandbox),
+      runtimeWorkspaceRoots: params.runtimeWorkspaceRoots ?? [thread.cwd],
+      cwd: thread.cwd,
     });
     return;
   }

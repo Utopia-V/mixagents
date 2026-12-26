@@ -8,6 +8,8 @@ This repository is mainly home to MixAgents Broker, a Codex plugin that keeps Co
 
 Native Codex subagents inherit the parent's provider, so a single subtask cannot run on a different one. Broker consists of a `$broker` Skill and a local MCP server. You configure routes in advance, each naming a provider and a model; when a subtask is dispatched, the MCP server starts a separate Codex App Server worker for the chosen route and returns its result to the current conversation.
 
+Set [`"maxAccess": "inherit"`](packages/broker/README.md#inherit-the-current-sandbox) on a route to follow the calling Codex session's sandbox. Workers launched from a full-access session can modify files outside the workspace.
+
 The npm package is [`mixagents-broker`](https://www.npmjs.com/package/mixagents-broker). Install it through this repository's marketplace:
 
 ```bash

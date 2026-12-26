@@ -8,14 +8,16 @@ import { BrokerError } from "./errors.js";
 import type {
   Access,
   BrokerConfig,
+  HostPermissions,
   ReasoningEffort,
+  RouteAccess,
   RouteConfig,
   RouteView,
 } from "./types.js";
 
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const ACCESS_VALUES = new Set<Access>(["read-only", "workspace-write"]);
+const ACCESS_VALUES = new Set<RouteAccess>(["read-only", "workspace-write", "inherit"]);
 const EFFORT_VALUES = new Set<ReasoningEffort>([
   "low",
   "medium",
@@ -362,10 +364,10 @@ function parseRoute(id: string, value: unknown): RouteConfig {
     throw new BrokerError("invalid_config", `routes.${id}.tags must be strings`);
   }
   const maxAccessValue = value.maxAccess ?? "read-only";
-  if (typeof maxAccessValue !== "string" || !ACCESS_VALUES.has(maxAccessValue as Access)) {
+  if (typeof maxAccessValue !== "string" || !ACCESS_VALUES.has(maxAccessValue as RouteAccess)) {
     throw new BrokerError(
       "invalid_config",
-      `routes.${id}.maxAccess must be read-only or workspace-write`,
+      `routes.${id}.maxAccess must be read-only, workspace-write or inherit`,
     );
   }
   const effortValue = value.reasoningEffort;
@@ -399,7 +401,7 @@ function parseRoute(id: string, value: unknown): RouteConfig {
     baseUrl: parsedUrl.toString().replace(/\/$/, ""),
     envHttpHeaders: parseEnvironmentHeaders(value.envHttpHeaders, id),
     tags: tagsValue.map((tag) => tag.trim()).filter(Boolean),
-    maxAccess: maxAccessValue as Access,
+    maxAccess: maxAccessValue as RouteAccess,
   };
   if (envKey) {
     route.envKey = envKey;
@@ -582,17 +584,23 @@ export function requireRoute(config: BrokerConfig, routeId: string): RouteConfig
   return route;
 }
 
-export function requireAccess(route: RouteConfig, requested: unknown): Access {
-  const accessValue = requested ?? "read-only";
-  if (typeof accessValue !== "string" || !ACCESS_VALUES.has(accessValue as Access)) {
-    throw new BrokerError("invalid_access", "access must be read-only or workspace-write");
+export function requireAccess(route: RouteConfig, requested: unknown, host?: HostPermissions): Access {
+  const limit = route.maxAccess === "inherit" ? host?.access : route.maxAccess;
+  if (!limit) {
+    throw new BrokerError("inheritance_unavailable", "No supported Codex sandbox state on this call");
   }
-  const result = accessValue as Access;
-  if (result === "workspace-write" && route.maxAccess !== "workspace-write") {
+  if (route.maxAccess === "inherit" && (requested === undefined || requested === "inherit")) {
+    return limit;
+  }
+  const accessValue = requested ?? "read-only";
+  if (accessValue !== "read-only" && accessValue !== "workspace-write") {
+    throw new BrokerError("invalid_access", "Use read-only, workspace-write or omit access");
+  }
+  if (accessValue === "workspace-write" && limit === "read-only") {
     throw new BrokerError(
       "access_denied",
       `route ${route.id} is capped at read-only access`,
     );
   }
-  return result;
+  return accessValue;
 }

@@ -137,7 +137,7 @@ async function launchServer(options = {}) {
           model: "fake-model",
           baseUrl: "http://127.0.0.1:19091",
           envKey: "TEST_PROVIDER_KEY",
-          maxAccess: "workspace-write",
+          maxAccess: options.maxAccess ?? "workspace-write",
         },
       },
     })}\n`,
@@ -214,6 +214,116 @@ async function launchServer(options = {}) {
 function approve() {
   return { action: "accept", content: { decision: "approve" } };
 }
+
+function hostMeta(cwd, permissionProfile = { type: "disabled" }) {
+  return {
+    threadId: "parent",
+    "codex/sandbox-launcher": { codexExecutable: process.execPath },
+    "codex/sandbox-state": {
+      permissionProfile,
+      sandboxCwd: pathToFileURL(cwd).href,
+      codexLinuxSandboxExe: null,
+      useLegacyLandlock: false,
+      useMxc: false,
+    },
+  };
+}
+
+function managedProfile(root) {
+  const special = (kind) => ({ type: "special", value: { kind } });
+  const entries = [{ path: special("root"), access: "read" }];
+  if (root) {
+    entries.push(
+      { path: { type: "path", path: root }, access: "write" },
+      { path: special("slash_tmp"), access: "write" },
+      { path: special("tmpdir"), access: "write" },
+    );
+    for (const name of [".git", ".agents", ".codex", ".aws"]) {
+      entries.push({
+        path: { type: "path", path: path.join(root, name) },
+        access: "read", missing_path_behavior: "skip",
+      });
+    }
+  }
+  return { type: "managed", file_system: { type: "restricted", entries }, network: "restricted" };
+}
+
+test("inherit requires host metadata and never accepts authority from arguments", async (t) => {
+  const app = await launchServer({ maxAccess: "inherit", onElicitation: approve });
+  t.after(() => app.close());
+  const { client, workspace: cwd } = app;
+  const full = hostMeta(cwd);
+  assert.deepEqual(app.initialized.capabilities.experimental["codex/sandbox-state"], {});
+  const call = (name, args, _meta) => client.request("tools/call", { name, arguments: args, _meta });
+  const args = { route: "mcp", task: "simple task", cwd, _meta: full };
+  const view = (await call("routes", {})).structuredContent.routes[0];
+  assert.equal(view.available, false);
+  assert.equal(view.permissionError, "inheritance_unavailable");
+  for (const invalid of [
+    undefined, {}, { ...full, "codex/sandbox-launcher": undefined },
+    hostMeta(cwd, { type: "disabled", customRestriction: true }),
+    hostMeta(cwd, { type: "external" }),
+    { ...full, "codex/sandbox-state-meta": {} },
+  ]) {
+    assert.equal((await call("spawn_agent", args, invalid)).structuredContent.code, "inheritance_unavailable");
+  }
+  const ro = hostMeta(cwd, managedProfile());
+  for (const access of ["danger-full-access", "workspace-write"]) {
+    assert.equal((await call("spawn_agent", { ...args, access }, ro)).isError, true);
+  }
+  assert.equal(client.elicitationRequests.length, 0);
+  await assert.rejects(access(app.dataDir), { code: "ENOENT" });
+});
+
+test("inherited workers are bound to the caller and profile on every tool", async (t) => {
+  const app = await launchServer({ maxAccess: "inherit", onElicitation: approve });
+  t.after(() => app.close());
+  const { client, workspace: cwd } = app;
+  const full = hostMeta(cwd);
+  const call = (name, args, _meta) => client.request("tools/call", { name, arguments: args, _meta });
+  const args = { route: "mcp", task: "simple task", cwd };
+  const { agentId } = (await call("spawn_agent", args, full)).structuredContent;
+  assert.match(agentId, /-full-/);
+  const narrow = await call("spawn_agent", { ...args, access: "read-only" }, full);
+  assert.match(narrow.structuredContent.agentId, /-ro-/);
+  for (const other of [
+    undefined, { ...full, threadId: "different" }, hostMeta(cwd, managedProfile()),
+    { ...full, "codex/sandbox-launcher": { codexExecutable: app.fakeBin } },
+  ]) {
+    for (const name of ["send", "interrupt_agent", "wait_agent"]) {
+      const result = await call(name, { agentId, agentIds: [agentId], message: "follow up" }, other);
+      assert.equal(result.structuredContent.code, "access_denied");
+    }
+    assert.deepEqual((await call("list_agents", {}, other)).structuredContent.agents, []);
+  }
+  const waited = await call("wait_agent", { agentIds: [agentId], timeoutMs: 2000 }, full);
+  assert.equal(waited.structuredContent.agents[0].status, "completed");
+  assert.equal(client.elicitationRequests.length, 0);
+});
+
+test("inherited workspace cannot be widened by approved roots or a directory link", async (t) => {
+  const app = await launchServer({
+    maxAccess: "inherit", workspaceRoots: ({ root }) => [root], onElicitation: approve,
+  });
+  t.after(() => app.close());
+  const { client, workspace, root } = app;
+  const outside = path.join(root, "outside");
+  await mkdir(outside);
+  const link = path.join(workspace, "link");
+  await symlink(outside, link, process.platform === "win32" ? "junction" : "dir");
+  const spawn = (cwd, profile) => client.request("tools/call", {
+    name: "spawn_agent", arguments: { route: "mcp", task: "simple task", cwd },
+    _meta: hostMeta(workspace, profile),
+  });
+  const policy = managedProfile(workspace);
+  for (const dir of [outside, link]) {
+    assert.equal((await spawn(dir, policy)).structuredContent.code, "access_denied");
+  }
+  assert.match((await spawn(workspace, policy)).structuredContent.agentId, /-rw-/);
+  policy.file_system.entries.push({ path: { type: "path", path: workspace }, access: "none" });
+  assert.equal((await spawn(workspace, policy)).structuredContent.code, "inheritance_unavailable");
+  assert.equal(client.elicitationRequests.length, 0);
+});
 
 function spawnAgent(client, cwd, task = "simple workspace task") {
   return client.request("tools/call", {

@@ -122,15 +122,36 @@ DeepSeek V4.1 Flash 这类原生使用 Chat Completions 的模型，由 OpenCode
 DeepSeek 官方 API 的文档只列出 Chat Completions 和 Anthropic 格式的 endpoint，没有
 Responses endpoint；本仓库没有验证过把它直接配置为 route。
 
-`workspaceRoots` 是可选的固定目录预授权，仅对 `workspace-write` 派发生效，并与
-MCP client 提供的 roots 合并。只读任务接受任意可读的绝对目录，无需弹窗确认；
+对于固定权限的路线，`workspaceRoots` 是可选的目录预授权，仅对 `workspace-write`
+派发生效，并与 MCP client 提供的 roots 合并。只读任务接受任意可读的绝对目录，无需弹窗确认；
 `workspace-write` 的 `cwd` 不在已授权目录内时，Broker 会在第一次派发前请求确认。
 确认后只在当前 MCP 连接内授权该目录的规范化真实路径及其子目录，不会写回配置。
 无法显示 MCP elicitation 的 client 如需 `workspace-write`，可显式配置 `workspaceRoots`。
 
-`maxAccess` 是 route 的权限上限，每次派发仍默认使用 `read-only`。修改 `broker.json`
-或 `credentials.json` 后，下一次调用 `routes` 或 `spawn_agent` 会自动重新加载，
-不需要重启 Codex 会话。
+固定权限路线每次派发默认只读，设置 `"maxAccess": "workspace-write"` 后可显式请求写入。
+修改 `broker.json` 或 `credentials.json` 后，下一次调用 `routes` 或 `spawn_agent`
+会自动重新加载，不需要重启 Codex 会话。
+
+### 继承当前会话的沙箱
+
+为可信路线设置 `"maxAccess": "inherit"`。用 `routes` 查看 `effectiveAccess`。
+调用 `spawn_agent` 时省略 `access` 即可跟随当前会话。单项任务可以显式指定 `read-only`
+或 `workspace-write` 来收窄权限。工具参数无法授予完全访问权限。
+
+| 发起会话 | 省略 `access` 时的子会话 |
+| --- | --- |
+| 只读 | 可以读取文件，不能写入 |
+| 工作区写入 | 沿用发起会话的可写根目录，适用于目录内的临时工作树 |
+| 完全访问 | 可以执行命令和修改工作区外的文件，无需确认 |
+
+继承路线直接采用宿主的沙箱范围，无需配置 `workspaceRoots` 或逐个确认目录。
+宿主没有传递审批策略，Broker 将 `approvalPolicy` 设为 `never`，拒绝额外提权。
+后续操作绑定发起线程及其沙箱，两者中任一发生变化都需要重新派发。
+
+已用 Codex 0.179.0 的本地 stdio 和内置沙箱验证。宿主未提供沙箱元数据或策略无法
+准确匹配时，`routes` 会显示 `inheritance_unavailable`，Broker 将停止派发。
+
+### 运行设置
 
 用 `MIXAGENTS_BROKER_CONFIG` 可以指定其他绝对配置路径。runtime state 在
 Linux/macOS 默认位于 `~/.local/state/mixagents-broker`，在 Windows 默认位于
@@ -228,7 +249,7 @@ controller 看到的状态只有 `starting`、`running`、`completed`、`failed`
 `interrupted` 和 `not_found`。如果无法保持配置的 provider、model、workspace 或
 权限边界，Broker 会直接失败，不会替换 route。
 
-多个 Codex 对话可以共用同一个 Broker 数据目录，彼此都能看到对方的 agent。
+固定权限路线下，多个 Codex 对话可以共用同一个 Broker 数据目录，彼此都能看到对方的 agent。
 `list_agents` 和 `wait_agent` 观察其他对话拥有的 agent 时不会接管它；由于收不到
 那个对话的通知，`wait_agent` 会轮询它的状态。只要那个对话的 Broker 仍在运行，
 对这类 agent 调用 `send` 或 `interrupt_agent` 会返回 `agent_owned_elsewhere`。
@@ -239,10 +260,10 @@ worker 为什么是独立进程，以及工具、状态、确认请求和恢复�
 
 ## 权限与数据
 
-- 每次派发默认使用 `read-only`；需要修改文件时才请求 `workspace-write`。
+- 固定权限路线默认使用 `read-only`，需要修改文件时才请求 `workspace-write`。
 - managed worker 直接修改传入的 workspace；Broker 不创建 worktree，也不合并改动。
 - worker 读取的文件内容和工具结果可能发送给所选 provider，由该 provider 计费。
-- worker 请求执行 sandbox 不允许的命令或文件修改时，你会看到确认提示；确认后，这项请求
+- 固定权限路线的 worker 请求执行 sandbox 不允许的命令或文件修改时，你会看到确认提示。确认后，这项请求
   会在 sandbox 之外执行。
 - Codex sandbox 管理权限，但不保证 `cwd` 之外的所有文件都不可读。
 - `interrupt_agent` 只停止本地 turn，上游计算和计费可能继续。

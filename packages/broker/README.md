@@ -135,18 +135,44 @@ Completions. DeepSeek's own API documents Chat Completions and
 Anthropic-format endpoints but no Responses endpoint, and using it directly as
 a route has not been verified in this repository.
 
-`workspaceRoots` is optional and applies to `workspace-write` dispatches,
-merged with roots provided by the MCP client. Read-only dispatches run in any
-readable absolute directory without a prompt. When a `workspace-write` call
-targets a `cwd` outside those roots, Broker asks for confirmation before the
-first dispatch. Approval covers that canonical directory and its descendants
-for the current MCP connection and is not written to configuration. Clients
-that cannot show MCP elicitation must configure `workspaceRoots` explicitly for
-`workspace-write`.
+For fixed-access routes, `workspaceRoots` is optional and applies to
+`workspace-write` dispatches, merged with roots provided by the MCP client.
+Read-only dispatches run in any readable absolute directory without a prompt.
+When a `workspace-write` call targets a `cwd` outside those roots, Broker asks
+for confirmation before the first dispatch. Approval covers that canonical
+directory and its descendants for the current MCP connection and is not written
+to configuration. Clients that cannot show MCP elicitation must configure
+`workspaceRoots` explicitly for `workspace-write`.
 
-`maxAccess` is the route's upper permission limit; each dispatch still defaults
-to `read-only`. Edits to `broker.json` or `credentials.json` are reloaded on
-the next `routes` or `spawn_agent` call without restarting Codex.
+Fixed routes default to `read-only`. Set `"maxAccess": "workspace-write"` to
+allow explicit requests for writes. Edits to `broker.json` or `credentials.json`
+are reloaded on the next `routes` or `spawn_agent` call without restarting
+Codex.
+
+### Inherit the current sandbox
+
+Set `"maxAccess": "inherit"` on a trusted route. Check `routes` for
+`effectiveAccess`. Omit `access` from `spawn_agent` to use that mode. You can
+narrow one assignment with `access: "read-only"` or `access: "workspace-write"`.
+A tool call cannot grant itself full access.
+
+| Calling session | Worker when `access` is omitted |
+| --- | --- |
+| Read-only | Can read files, cannot write |
+| Workspace-write | Uses the caller's writable roots, including for nested worktrees |
+| Full access | Can run commands and write outside the workspace without confirmation |
+
+Inherited routes use the host's sandbox in place of `workspaceRoots` and
+directory prompts. The host does not supply approval policy. Broker sets
+`approvalPolicy` to `never` and refuses requests for extra permissions.
+Workers remain bound to the issuing thread and sandbox across follow-ups.
+Changing either requires a new worker.
+
+This mode targets the built-in local stdio profiles tested on Codex 0.179.0.
+If Codex omits sandbox metadata or supplies an unrecognized policy, `routes`
+reports `inheritance_unavailable` and no worker starts.
+
+### Runtime settings
 
 Use `MIXAGENTS_BROKER_CONFIG` to select another absolute configuration path.
 Runtime state defaults to `~/.local/state/mixagents-broker` on Linux/macOS
@@ -261,7 +287,7 @@ The controller sees `starting`, `running`, `completed`, `failed`,
 configured provider, model, workspace, or access boundary; it does not
 substitute another route.
 
-Several Codex chats can share one Broker data directory, and each sees the
+For fixed routes, several Codex chats can share one Broker data directory, and each sees the
 others' agents. `list_agents` and `wait_agent` observe an agent owned by
 another chat without taking it over; `wait_agent` polls it, since that chat's
 notifications do not reach this one. `send` and `interrupt_agent` on such an
@@ -273,13 +299,13 @@ and describes the tools, statuses, approvals and recovery in detail.
 
 ## Permissions and data
 
-- Dispatch defaults to `read-only`. Request `workspace-write` only for work
+- Fixed routes default to `read-only`. Request `workspace-write` only for work
   that may change files.
 - A managed worker writes directly to the supplied workspace. Broker does not
   create worktrees or merge changes.
 - File content read by the worker and tool results may be sent to the selected
   provider, which bills the usage.
-- When a worker asks to run a command or change files its sandbox does not
+- When a worker on a fixed route asks to run a command or change files its sandbox does not
   allow, you get an approval prompt. Approving runs that request outside the
   sandbox.
 - The Codex sandbox controls permissions but is not a guarantee that every
